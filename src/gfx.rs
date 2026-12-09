@@ -212,6 +212,20 @@ impl Canvas {
         self.blend(Rect::new(r.x, r.y + d, d, r.h - d), 0, 150);
     }
 
+    /// A vertical strip `w` wide from row `y0` down to (not including) `y1`;
+    /// each row takes its colour from `lut[row - lut_top]`.
+    pub fn strip(&mut self, x: i32, w: i32, y0: i32, y1: i32, lut: &[u32], lut_top: i32) {
+        let r = Rect::ltrb(x, y0, x + w, y1).intersect(&self.clip);
+        if lut.is_empty() || r.w <= 0 {
+            return;
+        }
+        for y in r.y..r.bottom() {
+            let k = (y - lut_top).clamp(0, lut.len() as i32 - 1) as usize;
+            let d0 = (y * self.w + r.x) as usize;
+            self.px[d0..d0 + r.w as usize].fill(lut[k]);
+        }
+    }
+
     pub fn pixel(&self, x: i32, y: i32) -> u32 {
         let x = x.clamp(0, self.w - 1);
         let y = y.clamp(0, self.h - 1);

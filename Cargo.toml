@@ -1,6 +1,6 @@
 [package]
 name = "snazzamp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 build = "build.rs"
 description = "SnazzAMP - a retro skinned music player with three magnetic windows"

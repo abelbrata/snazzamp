@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORN
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
 use crate::gfx::Rect;
@@ -36,7 +36,6 @@ pub fn work_area(x: i32, y: i32) -> Rect {
 pub enum MenuItem<'a> {
     Item(u32, &'a str),
     Check(u32, &'a str, bool),
-    Disabled(&'a str),
     Sep,
 }
 
@@ -56,9 +55,6 @@ pub fn popup_menu(hwnd: isize, items: &[MenuItem]) -> u32 {
                 MenuItem::Check(id, label, on) => {
                     let flags = if *on { MF_STRING | MF_CHECKED } else { MF_STRING };
                     AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
-                }
-                MenuItem::Disabled(label) => {
-                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(label).as_ptr());
                 }
                 MenuItem::Sep => {
                     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());

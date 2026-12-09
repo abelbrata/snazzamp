@@ -13,6 +13,11 @@ pub const M_MIN: Rect = Rect::ltrb(892, 8, 925, 48);
 pub const M_SHADE: Rect = Rect::ltrb(926, 8, 958, 48);
 pub const M_CLOSE: Rect = Rect::ltrb(959, 8, 994, 48);
 pub const M_VIS: Rect = Rect::ltrb(39, 82, 370, 230);
+/// upper part of the display: the clock
+pub const M_TIME: Rect = Rect::ltrb(39, 82, 370, 150);
+/// lower part of the display: the visualizer (click area, and where it is drawn)
+pub const M_SPEC: Rect = Rect::ltrb(39, 150, 370, 230);
+pub const M_SPECAREA: Rect = Rect::ltrb(54, 158, 358, 224);
 pub const M_TITLE: Rect = Rect::ltrb(393, 86, 960, 127);
 pub const M_KBPS: Rect = Rect::ltrb(392, 148, 459, 184);
 pub const M_KHZ: Rect = Rect::ltrb(557, 148, 608, 184);
@@ -90,6 +95,7 @@ pub struct Skin {
     pub vol: Sprite,
     pub eqh: Sprite,
     pub scroll: Sprite,
+    pub icon: Image,
 }
 
 impl Skin {
@@ -106,6 +112,7 @@ impl Skin {
             vol: spr(include_bytes!("../assets/skin/handle_vol.png"), 46, 27),
             eqh: spr(include_bytes!("../assets/skin/handle_eq.png"), 31, 42),
             scroll: spr(include_bytes!("../assets/skin/handle_scroll.png"), 22, 70),
+            icon: to_image(&decode(include_bytes!("../assets/skin/icon.png")), s(130), s(130)),
         }
     }
     /// Skin pixels to screen pixels.

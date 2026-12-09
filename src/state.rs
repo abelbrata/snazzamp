@@ -9,6 +9,8 @@ use crate::audio::{self, Engine, EqParams, TrackInfo};
 
 /// Number of spectrum bars.
 pub const NB: usize = 19;
+/// Number of bars of the full-screen visualizer.
+pub const FB: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Play {
@@ -38,6 +40,7 @@ pub enum Hit {
     Balance,
     Seek,
     TimeDisp,
+    Vis,
     Logo,
     EqOn,
     EqAuto,
@@ -80,6 +83,7 @@ pub struct Config {
     pub gains: [f32; 10],
     pub on_top: bool,
     pub show_remaining: bool,
+    pub vis_style: u8,
     pub playlist: Vec<String>,
     pub current: Option<usize>,
     pub eq_mem: HashMap<String, Vec<f32>>,
@@ -103,6 +107,7 @@ impl Default for Config {
             gains: [0.0; 10],
             on_top: false,
             show_remaining: false,
+            vis_style: 0,
             playlist: Vec::new(),
             current: None,
             eq_mem: HashMap::new(),
@@ -173,15 +178,40 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     }
 }
 
-fn read_m3u(path: &Path) -> Vec<PathBuf> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let base = path.parent().unwrap_or(Path::new("."));
+fn ext_lower(p: &Path) -> String {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Playlist text: UTF-8 (.m3u8, with or without a byte-order mark) or, failing
+/// that, the one-byte Windows text that classic .m3u and .pls files use.
+fn decode_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+
+/// The file names in a playlist: .m3u / .m3u8 (one per line, `#` lines are
+/// comments) or .pls (`File1=...`).  Relative names are relative to `base`.
+pub fn parse_playlist(text: &str, pls: bool, base: &Path) -> Vec<PathBuf> {
     text.lines()
-        .map(|l| l.trim().trim_start_matches('\u{feff}'))
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::trim)
+        .filter_map(|l| {
+            if pls {
+                let (key, value) = l.split_once('=')?;
+                let key = key.trim().to_lowercase();
+                let number = key.strip_prefix("file")?;
+                (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then(|| value.trim())
+            } else {
+                (!l.starts_with('#')).then_some(l)
+            }
+        })
+        .map(|l| l.strip_prefix("file:///").unwrap_or(l))
+        // internet radio addresses are not files
+        .filter(|l| !l.is_empty() && !l.contains("://"))
         .map(|l| {
             let p = PathBuf::from(l);
             if p.is_absolute() {
@@ -193,11 +223,50 @@ fn read_m3u(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn read_playlist(path: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let base = path.parent().unwrap_or(Path::new("."));
+    parse_playlist(&decode_text(&bytes), ext_lower(path) == "pls", base)
+}
+
 pub fn is_playlist_file(p: &Path) -> bool {
-    matches!(
-        p.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
-        Some("m3u" | "m3u8")
-    )
+    matches!(ext_lower(p).as_str(), "m3u" | "m3u8" | "pls")
+}
+
+/// Moves the selected entries `delta` rows up (negative) or down, keeping
+/// their order; returns how many rows they really moved.
+pub fn move_selected(list: &mut [Entry], delta: i64) -> i64 {
+    let n = list.len();
+    let mut done = 0;
+    if n < 2 || !list.iter().any(|e| e.sel) {
+        return 0;
+    }
+    for _ in 0..delta.unsigned_abs() {
+        if delta < 0 {
+            if list[0].sel {
+                break;
+            }
+            for i in 1..n {
+                if list[i].sel && !list[i - 1].sel {
+                    list.swap(i - 1, i);
+                }
+            }
+            done -= 1;
+        } else {
+            if list[n - 1].sel {
+                break;
+            }
+            for i in (0..n - 1).rev() {
+                if list[i].sel && !list[i + 1].sel {
+                    list.swap(i, i + 1);
+                }
+            }
+            done += 1;
+        }
+    }
+    done
 }
 
 pub struct State {
@@ -221,6 +290,14 @@ pub struct State {
     pub peaks: [f32; NB],
     pub marquee: f32,
     pub show_remaining: bool,
+    /// index into draw::VIS_STYLES
+    pub vis_style: u8,
+    /// newest samples, for the oscilloscope
+    pub wave: Vec<f32>,
+    /// bars of the full-screen visualizer (only kept up to date while it is open)
+    pub fbars: Vec<f32>,
+    pub fpeaks: Vec<f32>,
+    pub full_open: bool,
     pub seek_drag: Option<f32>,
     pub on_top: bool,
     pub message: Option<String>,
@@ -276,6 +353,11 @@ impl State {
             peaks: [0.0; NB],
             marquee: 0.0,
             show_remaining: cfg.show_remaining,
+            vis_style: cfg.vis_style.min(4),
+            wave: vec![0.0; 1024],
+            fbars: vec![0.0; FB],
+            fpeaks: vec![0.0; FB],
+            full_open: false,
             seek_drag: None,
             on_top: cfg.on_top,
             message: None,
@@ -301,7 +383,7 @@ impl State {
             if p.is_dir() {
                 walk(p, &mut files, 0);
             } else if is_playlist_file(p) {
-                files.extend(read_m3u(p));
+                files.extend(read_playlist(p));
             } else {
                 files.push(p.clone());
             }
@@ -497,8 +579,7 @@ impl State {
     }
 
     pub fn set_balance(&mut self, b: f32) {
-        // a little notch in the middle makes "centre" easy to hit
-        self.balance = if b.abs() < 0.08 { 0.0 } else { b.clamp(-1.0, 1.0) };
+        self.balance = b.clamp(-1.0, 1.0);
         self.engine.set_balance(self.balance);
     }
 
@@ -574,11 +655,25 @@ impl State {
                 self.bars[i] = now[i].max(self.bars[i] - 0.07);
                 self.peaks[i] = self.bars[i].max(self.peaks[i] - 0.012);
             }
+            audio::waveform(&self.engine.shared, &mut self.wave);
+            if self.full_open {
+                let mut now = [0f32; FB];
+                audio::spectrum(&self.engine.shared, self.engine.rate, &mut now);
+                for i in 0..FB {
+                    self.fbars[i] = now[i].max(self.fbars[i] - 0.05);
+                    self.fpeaks[i] = self.fbars[i].max(self.fpeaks[i] - 0.008);
+                }
+            }
         } else if self.play == Play::Stopped {
             for i in 0..NB {
                 self.bars[i] = (self.bars[i] - 0.07).max(0.0);
                 self.peaks[i] = (self.peaks[i] - 0.03).max(0.0);
             }
+            for i in 0..FB {
+                self.fbars[i] = (self.fbars[i] - 0.05).max(0.0);
+                self.fpeaks[i] = (self.fpeaks[i] - 0.02).max(0.0);
+            }
+            self.wave.iter_mut().for_each(|w| *w *= 0.8);
         }
         changed
     }
@@ -594,21 +689,117 @@ impl State {
         cfg.gains = self.eq.gains;
         cfg.on_top = self.on_top;
         cfg.show_remaining = self.show_remaining;
+        cfg.vis_style = self.vis_style;
         cfg.playlist = self.list.iter().map(|e| e.path.to_string_lossy().to_string()).collect();
         cfg.current = self.current;
         cfg.eq_mem = self.eq_mem.clone();
     }
 
-    pub fn save_m3u(&self, path: &Path) -> std::io::Result<()> {
-        let mut s = String::from("#EXTM3U\r\n");
-        for e in &self.list {
-            s += &format!(
-                "#EXTINF:{},{}\r\n{}\r\n",
-                e.dur.map_or(-1, |d| d as i64),
-                e.title,
-                e.path.display()
-            );
+    /// Drag in the playlist: the selected rows travel `delta` rows.
+    pub fn drag_selected(&mut self, delta: i64) -> i64 {
+        let id = self.current_id();
+        let moved = move_selected(&mut self.list, delta);
+        self.current = id.and_then(|id| self.list.iter().position(|e| e.id == id));
+        if let Some(a) = self.anchor.as_mut() {
+            *a = (*a as i64 + moved).max(0) as usize;
         }
-        std::fs::write(path, s)
+        moved
+    }
+
+    /// Writes the list as .m3u8, .m3u or .pls, chosen by the file name.
+    pub fn save_playlist(&self, path: &Path) -> std::io::Result<()> {
+        let ext = ext_lower(path);
+        let mut s = String::new();
+        if ext == "pls" {
+            s += "[playlist]\r\n";
+            for (i, e) in self.list.iter().enumerate() {
+                let n = i + 1;
+                s += &format!("File{n}={}\r\nTitle{n}={}\r\n", e.path.display(), e.title);
+                s += &format!("Length{n}={}\r\n", e.dur.map_or(-1, |d| d as i64));
+            }
+            s += &format!("NumberOfEntries={}\r\nVersion=2\r\n", self.list.len());
+        } else {
+            s += "#EXTM3U\r\n";
+            for e in &self.list {
+                let secs = e.dur.map_or(-1, |d| d as i64);
+                s += &format!("#EXTINF:{secs},{}\r\n{}\r\n", e.title, e.path.display());
+            }
+        }
+        // .m3u8 is UTF-8 by definition.  Classic players read .m3u and .pls as
+        // one-byte text, so those are written that way whenever the names allow it.
+        let bytes: Vec<u8> = if ext != "m3u8" && s.chars().all(|c| (c as u32) < 256) {
+            s.chars().map(|c| c as u8).collect()
+        } else {
+            s.into_bytes()
+        };
+        std::fs::write(path, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(sel: &[bool]) -> Vec<Entry> {
+        sel.iter()
+            .enumerate()
+            .map(|(i, &sel)| Entry {
+                id: i as u64,
+                path: PathBuf::new(),
+                title: String::new(),
+                dur: None,
+                sel,
+            })
+            .collect()
+    }
+    fn ids(list: &[Entry]) -> Vec<u64> {
+        list.iter().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn selected_rows_move_together() {
+        let mut l = entries(&[false, true, true, false, false]);
+        assert_eq!(move_selected(&mut l, 2), 2);
+        assert_eq!(ids(&l), [0, 3, 4, 1, 2]);
+        assert_eq!(move_selected(&mut l, -3), -3);
+        assert_eq!(ids(&l), [1, 2, 0, 3, 4]);
+    }
+
+    #[test]
+    fn rows_stop_at_the_ends() {
+        let mut l = entries(&[false, false, true]);
+        assert_eq!(move_selected(&mut l, 5), 0);
+        assert_eq!(move_selected(&mut l, -5), -2);
+        assert_eq!(ids(&l), [2, 0, 1]);
+    }
+
+    #[test]
+    fn reads_m3u_with_comments_and_relative_names() {
+        let text = "#EXTM3U\r\n#EXTINF:215,Artist - Song\r\nC:\\Music\\a.mp3\r\nsub\\b.flac\r\n\r\nhttp://radio.example/stream\r\n";
+        let got = parse_playlist(text, false, Path::new("D:\\Lists"));
+        assert_eq!(
+            got,
+            [
+                PathBuf::from("C:\\Music\\a.mp3"),
+                PathBuf::from("D:\\Lists\\sub\\b.flac")
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_pls() {
+        let text = "[playlist]\nFile1=C:\\Music\\a.mp3\nTitle1=Song\nLength1=215\nfile2 = b.ogg\nNumberOfEntries=2\nVersion=2\n";
+        let got = parse_playlist(text, true, Path::new("D:\\Lists"));
+        assert_eq!(
+            got,
+            [PathBuf::from("C:\\Music\\a.mp3"), PathBuf::from("D:\\Lists\\b.ogg")]
+        );
+    }
+
+    #[test]
+    fn old_one_byte_text_is_read() {
+        // "Café.mp3" as Windows-1252 bytes is not valid UTF-8
+        assert_eq!(decode_text(b"Caf\xe9.mp3"), "Caf\u{e9}.mp3");
+        assert_eq!(decode_text("\u{feff}Caf\u{e9}.mp3".as_bytes()), "Caf\u{e9}.mp3");
     }
 }

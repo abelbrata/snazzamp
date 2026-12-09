@@ -23,7 +23,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Icon, Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 use draw::{controls, pl_geo, pl_limits, slider_val, EQ, MAIN, PL};
 use gfx::{Canvas, Fonts, Rect};
@@ -47,6 +47,10 @@ struct Opts {
     selftest: bool,
     /// test mode: jump to this second shortly after the start
     seek: Option<f64>,
+    /// test mode: open the About window / the full-screen visualizer at the start
+    about: bool,
+    full: bool,
+    vis: Option<u8>,
 }
 
 struct Win {
@@ -64,6 +68,82 @@ impl Win {
     fn rect(&self) -> Rect {
         Rect::new(self.pos.0, self.pos.1, self.size.0, self.size.1)
     }
+}
+
+/// A row being dragged in the playlist.
+struct ListDrag {
+    row: usize,
+    moved: bool,
+    /// a click on an already selected row selects only that row, but not
+    /// before the button is released: until then it may be a drag of them all
+    pending_single: Option<usize>,
+}
+
+/// Slider magnet: within `th` pixels of the middle the value becomes exactly
+/// the middle.  `travel` is the length of the slider's way in pixels.
+fn magnet(v: f32, travel: i32, th: i32, off: bool) -> f32 {
+    let th = th.min(travel / 8);
+    if !off && ((v - 0.5) * travel as f32).abs() <= th as f32 {
+        0.5
+    } else {
+        v
+    }
+}
+
+fn new_win(el: &ActiveEventLoop, attrs: WindowAttributes, pos: (i32, i32), size: (i32, i32)) -> Win {
+    let window = Rc::new(el.create_window(attrs).expect("cannot create window"));
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    };
+    let ctx = softbuffer::Context::new(window.clone()).expect("softbuffer context");
+    let surface = softbuffer::Surface::new(&ctx, window.clone()).expect("softbuffer surface");
+    Win {
+        window,
+        _ctx: ctx,
+        surface,
+        canvas: Canvas::new(size.0, size.1),
+        pos,
+        size,
+        visible: true,
+        hwnd,
+    }
+}
+
+/// Makes the canvas as big as the window; false while the window has no area.
+fn fit_canvas(w: &mut Win) -> bool {
+    let size = w.window.inner_size();
+    let (cw, ch) = (size.width as i32, size.height as i32);
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+    if w.canvas.w != cw || w.canvas.h != ch {
+        w.canvas = Canvas::new(cw, ch);
+    }
+    true
+}
+
+/// Shows the canvas in its window.
+fn present(w: &mut Win) {
+    let (Some(nw), Some(nh)) = (NonZeroU32::new(w.canvas.w as u32), NonZeroU32::new(w.canvas.h as u32)) else {
+        return;
+    };
+    if w.surface.resize(nw, nh).is_ok() {
+        if let Ok(mut buf) = w.surface.buffer_mut() {
+            if buf.len() == w.canvas.px.len() {
+                buf.copy_from_slice(&w.canvas.px);
+            }
+            let _ = buf.present();
+        }
+    }
+}
+
+fn save_png(c: &Canvas, file: &std::path::Path) -> bool {
+    let bytes: Vec<u8> =
+        c.px.iter()
+            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+            .collect();
+    image::save_buffer(file, &bytes, c.w as u32, c.h as u32, image::ExtendedColorType::Rgb8).is_ok()
 }
 
 struct Press {
@@ -140,6 +220,15 @@ struct App {
     fake_cursor: Option<(i32, i32)>,
     test_step: u32,
     test_log: String,
+    test_ids: Vec<u64>,
+    about: Option<Win>,
+    about_cursor: (i32, i32),
+    about_ok_down: bool,
+    /// the full-screen visualizer
+    full: Option<Win>,
+    full_opened: Instant,
+    last_vis_click: Option<Instant>,
+    list_drag: Option<ListDrag>,
 }
 
 impl App {
@@ -252,14 +341,10 @@ impl App {
             ..
         } = self;
         let w = &mut wins[i];
-        let size = w.window.inner_size();
-        let (cw, ch) = (size.width as i32, size.height as i32);
-        if cw <= 0 || ch <= 0 {
+        if !fit_canvas(w) {
             return;
         }
-        if w.canvas.w != cw || w.canvas.h != ch {
-            w.canvas = Canvas::new(cw, ch);
-        }
+        let ch = w.canvas.h;
         let pressed = press.as_ref().filter(|p| p.win == i && p.inside).map(|p| p.hit);
         match i {
             MAIN => draw::draw_main(&mut w.canvas, st, skin, fonts, vis, pressed),
@@ -270,14 +355,172 @@ impl App {
                 draw::draw_pl(&mut w.canvas, st, skin, fonts, pressed);
             }
         }
-        let (nw, nh) = (NonZeroU32::new(cw as u32).unwrap(), NonZeroU32::new(ch as u32).unwrap());
-        if w.surface.resize(nw, nh).is_ok() {
-            if let Ok(mut buf) = w.surface.buffer_mut() {
-                if buf.len() == w.canvas.px.len() {
-                    buf.copy_from_slice(&w.canvas.px);
-                }
-                let _ = buf.present();
+        present(w);
+    }
+
+    // ------------------------------------------------- about, full screen
+
+    fn open_about(&mut self, el: &ActiveEventLoop) {
+        if let Some(a) = &self.about {
+            a.window.focus_window();
+            return;
+        }
+        let g = draw::about_geo(&self.skin);
+        let m = self.wins[MAIN].rect();
+        let work = win::work_area(m.x, m.y);
+        let pos = (
+            (m.x + (m.w - g.size.0) / 2).clamp(work.x, (work.right() - g.size.0).max(work.x)),
+            (m.y + self.skin.s(60)).clamp(work.y, (work.bottom() - g.size.1).max(work.y)),
+        );
+        let attrs = Window::default_attributes()
+            .with_title("About SnazzAMP")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_inner_size(PhysicalSize::new(g.size.0 as u32, g.size.1 as u32))
+            .with_position(PhysicalPosition::new(pos.0, pos.1))
+            .with_skip_taskbar(true)
+            .with_owner_window(self.wins[MAIN].hwnd);
+        let w = new_win(el, attrs, pos, g.size);
+        win::square_corners(w.hwnd);
+        if self.st.on_top {
+            w.window.set_window_level(WindowLevel::AlwaysOnTop);
+        }
+        w.window.request_redraw();
+        self.about = Some(w);
+        self.about_ok_down = false;
+    }
+
+    fn redraw_about(&mut self) {
+        let App {
+            about,
+            skin,
+            fonts,
+            about_cursor,
+            about_ok_down,
+            ..
+        } = self;
+        let Some(w) = about else { return };
+        if fit_canvas(w) {
+            let hover = draw::about_geo(skin).link.contains(about_cursor.0, about_cursor.1);
+            draw::draw_about(&mut w.canvas, skin, fonts, &skin.icon, hover, *about_ok_down);
+            present(w);
+        }
+    }
+
+    fn about_event(&mut self, event: WindowEvent) {
+        let g = draw::about_geo(&self.skin);
+        let (x, y) = self.about_cursor;
+        let Some(w) = &self.about else { return };
+        match event {
+            WindowEvent::CloseRequested => self.about = None,
+            WindowEvent::RedrawRequested => self.redraw_about(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.about_cursor = (position.x as i32, position.y as i32);
+                let (x, y) = self.about_cursor;
+                let hot = g.link.contains(x, y) || g.ok.contains(x, y) || g.close.contains(x, y);
+                w.window
+                    .set_cursor(if hot { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.window.request_redraw();
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if g.link.contains(x, y) {
+                    // Explorer hands the address to the default browser
+                    let _ = std::process::Command::new("explorer").arg(draw::ABOUT_URL).spawn();
+                } else if g.close.contains(x, y) {
+                    self.about = None;
+                } else if g.ok.contains(x, y) {
+                    self.about_ok_down = true;
+                    w.window.request_redraw();
+                } else {
+                    let _ = w.window.drag_window();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if std::mem::take(&mut self.about_ok_down) {
+                    if g.ok.contains(x, y) {
+                        self.about = None;
+                    } else {
+                        w.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
+                    self.about = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens or closes the full-screen visualizer.
+    fn toggle_full(&mut self, el: &ActiveEventLoop) {
+        if self.full.take().is_some() {
+            self.st.full_open = false;
+            self.wins[MAIN].window.focus_window();
+            return;
+        }
+        let mon = self.wins[MAIN].window.current_monitor();
+        let size = mon
+            .as_ref()
+            .map_or((1280, 720), |m| (m.size().width as i32, m.size().height as i32));
+        let pos = mon.as_ref().map_or((0, 0), |m| (m.position().x, m.position().y));
+        let attrs = Window::default_attributes()
+            .with_title("SnazzAMP Visualizer")
+            .with_decorations(false)
+            .with_fullscreen(Some(Fullscreen::Borderless(mon)));
+        let w = new_win(el, attrs, pos, size);
+        w.window.set_cursor_visible(false);
+        w.window.focus_window();
+        if self.st.vis_style == 4 {
+            // "Off" makes no sense on a whole screen
+            self.st.vis_style = 0;
+        }
+        self.full = Some(w);
+        self.full_opened = Instant::now();
+        self.st.full_open = true;
+    }
+
+    fn redraw_full(&mut self) {
+        let App {
+            full,
+            st,
+            fonts,
+            full_opened,
+            ..
+        } = self;
+        let Some(w) = full else { return };
+        if fit_canvas(w) {
+            draw::draw_full(&mut w.canvas, st, fonts, full_opened.elapsed() < Duration::from_secs(5));
+            present(w);
+        }
+    }
+
+    fn full_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.toggle_full(el),
+            WindowEvent::RedrawRequested => self.redraw_full(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    self.st.vis_style = (self.st.vis_style + 1) % 4;
+                    self.full_opened = Instant::now();
+                }
+                (MouseButton::Right, ElementState::Released) => self.toggle_full(el),
+                _ => {}
+            },
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.on_key(el, &event.logical_key);
+            }
+            _ => {}
         }
     }
 
@@ -376,6 +619,7 @@ impl App {
         if (old - scale).abs() < 0.001 {
             return;
         }
+        self.about = None;
         // remember which window hangs under which
         let mut below = [None; 3];
         for i in [EQ, PL] {
@@ -453,6 +697,7 @@ impl App {
         let row = self.st.scroll + ((y - g.list.y - g.pad).max(0) / g.row_h) as usize;
         let n = self.st.list.len();
         let ctrl = self.mods.control_key();
+        self.list_drag = None;
         if row >= n {
             if !ctrl {
                 self.st.list.iter_mut().for_each(|e| e.sel = false);
@@ -469,6 +714,7 @@ impl App {
             self.mark_all();
             return;
         }
+        let mut pending = None;
         if ctrl {
             self.st.list[row].sel = !self.st.list[row].sel;
             self.st.anchor = Some(row);
@@ -479,10 +725,21 @@ impl App {
                 e.sel = k >= lo && k <= hi;
             }
         } else {
-            for (k, e) in self.st.list.iter_mut().enumerate() {
-                e.sel = k == row;
+            if self.st.list[row].sel {
+                pending = Some(row);
+            } else {
+                for (k, e) in self.st.list.iter_mut().enumerate() {
+                    e.sel = k == row;
+                }
             }
             self.st.anchor = Some(row);
+        }
+        if self.st.list[row].sel {
+            self.list_drag = Some(ListDrag {
+                row,
+                moved: false,
+                pending_single: pending,
+            });
         }
     }
 
@@ -492,17 +749,20 @@ impl App {
         let (i, hit) = (p.win, p.hit);
         let (x, y) = self.cursor[i];
         let sk = &self.skin;
+        // Shift switches the slider magnet off
+        let free = self.mods.shift_key();
+        let th = sk.s(11).max(4);
         match hit {
             Hit::Drag => return self.drag_windows(),
             Hit::Grip => return self.resize_playlist(),
             Hit::Volume => {
                 let r = sk.r(skin::M_VOL);
                 let v = slider_val(r.x, r.right(), sk.vol.w / 2, x);
-                self.st.set_volume(v);
+                self.st.set_volume(magnet(v, r.w - sk.vol.w, th, free));
             }
             Hit::Balance => {
                 let r = sk.r(skin::M_BAL);
-                let v = slider_val(r.x, r.right(), sk.vol.w / 2, x);
+                let v = magnet(slider_val(r.x, r.right(), sk.vol.w / 2, x), r.w - sk.vol.w, th, free);
                 self.st.set_balance(v * 2.0 - 1.0);
             }
             Hit::Seek => {
@@ -512,11 +772,14 @@ impl App {
                 }
             }
             Hit::Band(k) => {
-                let v = slider_val(sk.s(skin::E_SLIDER_TOP), sk.s(skin::E_SLIDER_BOTTOM), sk.eqh.h / 2, y);
-                let mut db = (0.5 - v) * 24.0;
-                if db.abs() < 0.7 {
-                    db = 0.0;
-                }
+                let (top, bottom) = (sk.s(skin::E_SLIDER_TOP), sk.s(skin::E_SLIDER_BOTTOM));
+                let v = magnet(
+                    slider_val(top, bottom, sk.eqh.h / 2, y),
+                    bottom - top - sk.eqh.h,
+                    th,
+                    free,
+                );
+                let db = (0.5 - v) * 24.0;
                 if k == 0 {
                     self.st.eq.preamp = db;
                 } else {
@@ -530,7 +793,28 @@ impl App {
                 let v = slider_val(g.track.y, g.track.bottom(), sk.scroll.h / 2, y);
                 self.st.scroll = (v * max as f32).round() as usize;
             }
-            Hit::List => return,
+            Hit::List => {
+                // drag the selected rows to a new place
+                let g = pl_geo(sk, self.wins[PL].size.1);
+                let n = self.st.list.len();
+                let Some(d) = self.list_drag.as_mut() else { return };
+                if n == 0 {
+                    return;
+                }
+                let max = n.saturating_sub(g.rows);
+                if y < g.list.y && self.st.scroll > 0 {
+                    self.st.scroll -= 1;
+                } else if y >= g.list.bottom() && self.st.scroll < max {
+                    self.st.scroll += 1;
+                }
+                let shown = ((y - g.list.y - g.pad).max(0) / g.row_h).min(g.rows as i32 - 1) as usize;
+                let row = (self.st.scroll + shown).min(n - 1);
+                let moved = self.st.drag_selected(row as i64 - d.row as i64);
+                if moved != 0 {
+                    d.moved = true;
+                    d.row = (d.row as i64 + moved) as usize;
+                }
+            }
             _ => {
                 let inside = self.hit_test(i, x, y) == hit;
                 let p = self.press.as_mut().unwrap();
@@ -551,7 +835,16 @@ impl App {
                     self.st.seek_to(t as f64 * d);
                 }
             }
-            Hit::Drag | Hit::Grip | Hit::Volume | Hit::Balance | Hit::Band(_) | Hit::List | Hit::Scroll => {}
+            Hit::List => {
+                if let Some(d) = self.list_drag.take() {
+                    if let (false, Some(row)) = (d.moved, d.pending_single) {
+                        for (k, e) in self.st.list.iter_mut().enumerate() {
+                            e.sel = k == row;
+                        }
+                    }
+                }
+            }
+            Hit::Drag | Hit::Grip | Hit::Volume | Hit::Balance | Hit::Band(_) | Hit::Scroll => {}
             hit if p.inside => self.action(el, p.win, hit),
             _ => {}
         }
@@ -580,7 +873,8 @@ impl App {
 
     fn action(&mut self, el: &ActiveEventLoop, i: usize, hit: Hit) {
         match hit {
-            Hit::Menu | Hit::Logo => self.main_menu(el, i),
+            Hit::Menu => self.main_menu(el, i),
+            Hit::Logo => self.open_about(el),
             Hit::Min => self.wins[MAIN].window.set_minimized(true),
             Hit::Shade => {
                 let cur = SCALES
@@ -608,6 +902,21 @@ impl App {
             Hit::EqBtn => self.set_visible(EQ, !self.wins[EQ].visible),
             Hit::PlBtn => self.set_visible(PL, !self.wins[PL].visible),
             Hit::TimeDisp => self.st.show_remaining = !self.st.show_remaining,
+            Hit::Vis => {
+                let now = Instant::now();
+                let double = self
+                    .last_vis_click
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450));
+                if double {
+                    // the first click of the pair already went to the next style: take that back
+                    self.st.vis_style = (self.st.vis_style + 4) % 5;
+                    self.last_vis_click = None;
+                    self.toggle_full(el);
+                } else {
+                    self.st.vis_style = (self.st.vis_style + 1) % 5;
+                    self.last_vis_click = Some(now);
+                }
+            }
             Hit::EqOn => {
                 self.st.eq.on = !self.st.eq.on;
                 self.st.engine.set_eq(self.st.eq);
@@ -697,7 +1006,9 @@ impl App {
                 match self.menu(i, &items) {
                     1 => self.st.retain(|_| false),
                     2 => {
-                        let d = self.dialog("Open playlist").add_filter("Playlist", &["m3u", "m3u8"]);
+                        let d = self
+                            .dialog("Open playlist")
+                            .add_filter("Playlist", &["m3u", "m3u8", "pls"]);
                         if let Some(f) = d.pick_file() {
                             self.st.retain(|_| false);
                             self.st.add_paths(&[f]);
@@ -706,10 +1017,12 @@ impl App {
                     3 => {
                         let d = self
                             .dialog("Save playlist")
-                            .add_filter("Playlist", &["m3u8"])
+                            .add_filter("M3U8 playlist (UTF-8)", &["m3u8"])
+                            .add_filter("M3U playlist", &["m3u"])
+                            .add_filter("PLS playlist", &["pls"])
                             .set_file_name("playlist.m3u8");
                         if let Some(f) = d.save_file() {
-                            if let Err(e) = self.st.save_m3u(&f) {
+                            if let Err(e) = self.st.save_playlist(&f) {
                                 self.st.message = Some(format!("Cannot save playlist: {e}"));
                             }
                         }
@@ -734,7 +1047,7 @@ impl App {
 
     fn pick_files(&self, title: &str) -> Option<Vec<PathBuf>> {
         let mut exts: Vec<&str> = audio::AUDIO_EXTS.to_vec();
-        exts.extend(["m3u", "m3u8"]);
+        exts.extend(["m3u", "m3u8", "pls"]);
         self.dialog(title)
             .add_filter("Music", &exts)
             .add_filter("All files", &["*"])
@@ -801,12 +1114,18 @@ impl App {
                 (SCALES[k] - self.skin.scale).abs() < 0.01,
             ));
         }
+        items.push(MenuItem::Sep);
+        let styles: Vec<String> = draw::VIS_STYLES.iter().map(|n| format!("Visualizer: {n}")).collect();
+        for (k, l) in styles.iter().enumerate() {
+            items.push(MenuItem::Check(30 + k as u32, l, self.st.vis_style as usize == k));
+        }
         items.extend([
+            MenuItem::Item(7, "Visualizer full screen\tF11"),
             MenuItem::Sep,
             MenuItem::Check(5, "Always on top", self.st.on_top),
             MenuItem::Check(6, "Show time remaining", self.st.show_remaining),
             MenuItem::Sep,
-            MenuItem::Disabled(concat!("SnazzAMP ", env!("CARGO_PKG_VERSION"))),
+            MenuItem::Item(8, "About SnazzAMP..."),
             MenuItem::Item(9, "Exit"),
         ]);
         match self.menu(i, &items) {
@@ -830,7 +1149,10 @@ impl App {
                 }
             }
             6 => self.st.show_remaining = !self.st.show_remaining,
+            7 => self.toggle_full(el),
+            8 => self.open_about(el),
             9 => self.quit(el),
+            k if (30..35).contains(&k) => self.st.vis_style = (k - 30) as u8,
             k if k >= 20 && (k as usize - 20) < SCALES.len() => self.set_scale(SCALES[k as usize - 20]),
             _ => {}
         }
@@ -840,6 +1162,12 @@ impl App {
     fn on_key(&mut self, el: &ActiveEventLoop, key: &Key) {
         let ctrl = self.mods.control_key();
         match key {
+            Key::Named(NamedKey::Escape) => {
+                if self.full.is_some() {
+                    self.toggle_full(el);
+                }
+            }
+            Key::Named(NamedKey::F11) => self.toggle_full(el),
             Key::Named(NamedKey::Space) => {
                 if self.st.play == Play::Stopped {
                     self.st.play()
@@ -874,6 +1202,7 @@ impl App {
                 ("b", false) => self.st.next(true),
                 ("s", false) => self.st.shuffle = !self.st.shuffle,
                 ("r", false) => self.st.repeat = !self.st.repeat,
+                ("f", false) => self.toggle_full(el),
                 _ => return,
             },
             _ => return,
@@ -894,6 +1223,8 @@ impl App {
             self.st.to_config(&mut cfg);
             cfg.save();
         }
+        self.about = None;
+        self.full = None;
         self.st.stop();
         el.exit();
     }
@@ -913,6 +1244,17 @@ impl App {
             if sec != self.last_sec {
                 self.last_sec = sec;
                 self.mark(PL);
+            }
+        }
+        if let Some(f) = &self.full {
+            f.window.request_redraw();
+        }
+        // a row dragged past the top or bottom of the list keeps it scrolling
+        if self.press.as_ref().is_some_and(|p| p.hit == Hit::List) && self.list_drag.is_some() {
+            let g = pl_geo(&self.skin, self.wins[PL].size.1);
+            let y = self.cursor[PL].1;
+            if y < g.list.y || y >= g.list.bottom() {
+                self.on_drag();
             }
         }
         if self.opts.selftest {
@@ -942,6 +1284,9 @@ impl App {
         if let Some(c) = self.fake_cursor.as_mut() {
             *c = (c.0 + d.0, c.1 + d.1);
         }
+        if let Some(w) = self.press.as_ref().map(|p| p.win) {
+            self.cursor[w] = (self.cursor[w].0 + d.0, self.cursor[w].1 + d.1);
+        }
         self.on_drag();
     }
 
@@ -960,8 +1305,7 @@ impl App {
         let (m, e, p) = (self.real_rect(MAIN), self.real_rect(EQ), self.real_rect(PL));
         let mut check = |name: &str, ok: bool| {
             self.test_log += &format!(
-                "{} {name}: main {m:?} eq {e:?} pl {p:?}
-",
+                "{} {name}: main {m:?} eq {e:?} pl {p:?}\n",
                 if ok { "PASS" } else { "FAIL" }
             );
         };
@@ -1030,6 +1374,36 @@ impl App {
                     "bigger size keeps the stack",
                     e.y == m.bottom() && p.y == e.bottom() && e.x == m.x && m.w == self.skin.s(skin::W),
                 );
+                // drag the first playlist row two places down
+                self.test_ids = self.st.list.iter().take(3).map(|e| e.id).collect();
+                let g = pl_geo(&self.skin, self.wins[PL].size.1);
+                self.fake_press(PL, (g.list.x + 40, g.list.y + g.pad + g.row_h / 2));
+                self.fake_move((0, 2 * g.row_h));
+                self.on_release(el);
+            }
+            7 if t > 3.9 => {
+                let now: Vec<u64> = self.st.list.iter().take(3).map(|e| e.id).collect();
+                let want = self.test_ids.clone();
+                let ok = want.len() == 3 && now == [want[1], want[2], want[0]];
+                // slider magnet: a press just off the middle lands on 0 dB, one far away does not
+                let sk = &self.skin;
+                let mid = (sk.s(skin::E_SLIDER_TOP) + sk.s(skin::E_SLIDER_BOTTOM)) / 2;
+                let (x3, x4) = (sk.s(skin::E_SLIDER_X[3] as i32), sk.s(skin::E_SLIDER_X[4] as i32));
+                let far = sk.s(50);
+                self.fake_press(EQ, (x3, mid + 3));
+                self.on_release(el);
+                self.fake_press(EQ, (x4, mid - far));
+                self.on_release(el);
+                let (near_db, far_db) = (self.st.eq.gains[2], self.st.eq.gains[3]);
+                let pf = |ok: bool| if ok { "PASS" } else { "FAIL" };
+                self.test_log += &format!(
+                    "{} playlist row dragged two places down: {now:?} from {want:?}\n",
+                    pf(ok)
+                );
+                self.test_log += &format!(
+                    "{} slider magnet: near the middle {near_db} dB, far from it {far_db:.1} dB\n",
+                    pf(near_db == 0.0 && far_db > 2.0)
+                );
             }
             _ => return,
         }
@@ -1043,31 +1417,30 @@ impl App {
         for (i, name) in ["main", "eq", "playlist"].iter().enumerate() {
             self.redraw(i);
             let w = &self.wins[i];
-            let bytes: Vec<u8> = w
-                .canvas
-                .px
-                .iter()
-                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
-                .collect();
-            let file = dir.join(format!("{name}.png"));
-            let r = image::save_buffer(
-                &file,
-                &bytes,
-                w.canvas.w as u32,
-                w.canvas.h as u32,
-                image::ExtendedColorType::Rgb8,
-            );
+            let r = save_png(&w.canvas, &dir.join(format!("{name}.png")));
             let real = w.window.outer_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
             let size = w.window.inner_size();
             log += &format!(
                 "{name}: pos {:?} real {:?} size {:?} real {}x{} visible {} saved {:?}\n",
-                w.pos,
-                real,
-                w.size,
-                size.width,
-                size.height,
-                w.visible,
-                r.is_ok()
+                w.pos, real, w.size, size.width, size.height, w.visible, r
+            );
+        }
+        self.redraw_about();
+        if let Some(w) = &self.about {
+            log += &format!(
+                "about: {}x{} saved {}\n",
+                w.canvas.w,
+                w.canvas.h,
+                save_png(&w.canvas, &dir.join("about.png"))
+            );
+        }
+        self.redraw_full();
+        if let Some(w) = &self.full {
+            log += &format!(
+                "full: {}x{} saved {}\n",
+                w.canvas.w,
+                w.canvas.h,
+                save_png(&w.canvas, &dir.join("full.png"))
             );
         }
         log += &format!(
@@ -1107,10 +1480,25 @@ impl ApplicationHandler for App {
                 e.sel = true;
             }
         }
+        if let Some(v) = self.opts.vis {
+            self.st.vis_style = v.min(4);
+        }
+        if self.opts.about {
+            self.open_about(el);
+        }
+        if self.opts.full {
+            self.toggle_full(el);
+        }
         self.started = Instant::now();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.about.as_ref().is_some_and(|w| w.window.id() == id) {
+            return self.about_event(event);
+        }
+        if self.full.as_ref().is_some_and(|w| w.window.id() == id) {
+            return self.full_event(el, event);
+        }
         let Some(i) = self.wins.iter().position(|w| w.window.id() == id) else {
             return;
         };
@@ -1205,6 +1593,9 @@ fn parse_args() -> Opts {
         demo: false,
         selftest: false,
         seek: None,
+        about: false,
+        full: false,
+        vis: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -1216,6 +1607,9 @@ fn parse_args() -> Opts {
             "--demo" => o.demo = true,
             "--selftest" => o.selftest = true,
             "--seek" => o.seek = args.next().and_then(|v| v.parse().ok()),
+            "--about" => o.about = true,
+            "--full" => o.full = true,
+            "--vis" => o.vis = args.next().and_then(|v| v.parse().ok()),
             _ => o.paths.push(PathBuf::from(a)),
         }
     }
@@ -1280,6 +1674,14 @@ fn main() {
         fake_cursor: None,
         test_step: 0,
         test_log: String::new(),
+        test_ids: Vec::new(),
+        about: None,
+        about_cursor: (0, 0),
+        about_ok_down: false,
+        full: None,
+        full_opened: Instant::now(),
+        last_vis_click: None,
+        list_drag: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

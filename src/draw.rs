@@ -1,7 +1,7 @@
 //! Paints the three windows.
-use crate::gfx::{rgb, Canvas, Fonts, Rect};
+use crate::gfx::{rgb, Canvas, Fonts, Image, Rect};
 use crate::skin::*;
-use crate::state::{fmt_time, Hit, Play, State, NB};
+use crate::state::{fmt_time, Hit, Play, State};
 
 pub const MAIN: usize = 0;
 pub const EQ: usize = 1;
@@ -69,7 +69,8 @@ pub fn controls(win: usize, skin: &Skin, h: i32) -> Vec<(Hit, Rect)> {
             (Hit::Min, r(M_MIN)),
             (Hit::Shade, r(M_SHADE)),
             (Hit::Close, r(M_CLOSE)),
-            (Hit::TimeDisp, r(M_VIS)),
+            (Hit::TimeDisp, r(M_TIME)),
+            (Hit::Vis, r(M_SPEC)),
             (Hit::EqBtn, r(M_EQBTN)),
             (Hit::PlBtn, r(M_PLBTN)),
             (
@@ -162,6 +163,7 @@ fn is_push_button(hit: Hit) -> bool {
             | Hit::Balance
             | Hit::Seek
             | Hit::TimeDisp
+            | Hit::Vis
             | Hit::Band(_)
             | Hit::Grip
             | Hit::List
@@ -332,25 +334,15 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
             }
         }
     }
-    let (bx, by, bh) = (s(54), s(224), s(66));
-    let (pitch, bw) = (s(16).max(3), s(12).max(2));
-    for i in 0..NB {
-        let x = bx + i as i32 * pitch;
-        let h = (st.bars[i] * bh as f32) as i32;
-        for row in 0..h {
-            let t = row as f32 / bh as f32;
-            let col = if t < 0.55 {
-                lerp_color((20.0, 200.0, 20.0), (220.0, 230.0, 30.0), t / 0.55)
-            } else {
-                lerp_color((220.0, 230.0, 30.0), (240.0, 60.0, 30.0), (t - 0.55) / 0.45)
-            };
-            c.fill(Rect::new(x, by - row - 1, bw, 1), col);
-        }
-        let ph = (st.peaks[i] * bh as f32) as i32;
-        if ph > 1 {
-            c.fill(Rect::new(x, by - ph - s(3).max(1), bw, s(3).max(1)), rgb(214, 220, 236));
-        }
-    }
+    draw_vis(
+        c,
+        skin.r(M_SPECAREA),
+        st.vis_style,
+        &st.bars,
+        &st.peaks,
+        &st.wave,
+        s(3).max(1),
+    );
     c.reset_clip();
 
     // ---- title
@@ -602,4 +594,296 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
     }
     c.reset_clip();
     draw_pressed(c, PL, skin, pressed);
+}
+
+// ------------------------------------------------------------- visualizer
+
+pub const VIS_STYLES: [&str; 5] = ["Spectrum bars", "Fine spectrum", "Oscilloscope", "Mirror bars", "Off"];
+
+/// Green at the bottom, yellow in the middle, red at the top.
+fn vis_color(t: f32) -> u32 {
+    if t < 0.55 {
+        lerp_color((20.0, 200.0, 20.0), (220.0, 230.0, 30.0), t / 0.55)
+    } else {
+        lerp_color((220.0, 230.0, 30.0), (240.0, 60.0, 30.0), (t - 0.55) / 0.45)
+    }
+}
+
+/// Draws one visualizer style into `area`.  `u` is the line thickness, so the
+/// same code serves the small display and the full screen.
+pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f32], wave: &[f32], u: i32) {
+    let n = bars.len().min(peaks.len());
+    if n == 0 || area.w <= 0 || area.h <= 0 {
+        return;
+    }
+    let h = area.h;
+    let u = u.max(1);
+    let cap = rgb(214, 220, 236);
+    let mirror = style == 3;
+    // colour of every row: by height above the floor, or by distance from the middle
+    let lut: Vec<u32> = (0..h)
+        .map(|row| {
+            let t = if mirror {
+                (row - h / 2).abs() as f32 / (h as f32 / 2.0)
+            } else {
+                1.0 - row as f32 / h as f32
+            };
+            vis_color(t)
+        })
+        .collect();
+    match style {
+        0 | 3 => {
+            let pitch = (area.w / n as i32).max(2);
+            let bw = (pitch * 3 / 4).max(1);
+            let x0 = area.x + (area.w - pitch * n as i32 + (pitch - bw)) / 2;
+            for i in 0..n {
+                let x = x0 + i as i32 * pitch;
+                if mirror {
+                    let mid = area.y + h / 2;
+                    let half = (bars[i] * h as f32 / 2.0) as i32;
+                    c.strip(x, bw, mid - half, mid + half.max(1), &lut, area.y);
+                    let ph = (peaks[i] * h as f32 / 2.0) as i32;
+                    if ph > u {
+                        c.fill(Rect::new(x, mid - ph - u, bw, u), cap);
+                        c.fill(Rect::new(x, mid + ph, bw, u), cap);
+                    }
+                } else {
+                    let bh = (bars[i] * h as f32) as i32;
+                    c.strip(x, bw, area.bottom() - bh, area.bottom(), &lut, area.y);
+                    let ph = (peaks[i] * h as f32) as i32;
+                    if ph > 1 {
+                        c.fill(Rect::new(x, area.bottom() - ph - u, bw, u), cap);
+                    }
+                }
+            }
+        }
+        1 => {
+            // a smooth filled curve through the bar levels, with a bright edge
+            let mut x = area.x;
+            while x < area.right() {
+                let t = (x - area.x) as f32 / area.w as f32 * (n - 1) as f32;
+                let i = (t as usize).min(n - 1);
+                let f = t - i as f32;
+                let f = f * f * (3.0 - 2.0 * f);
+                let level = bars[i] + (bars[(i + 1).min(n - 1)] - bars[i]) * f;
+                let bh = (level * h as f32) as i32;
+                c.strip(x, u, area.bottom() - bh, area.bottom(), &lut, area.y);
+                if bh > 0 {
+                    c.fill(Rect::new(x, area.bottom() - bh - u, u, u), cap);
+                }
+                x += u;
+            }
+        }
+        2 => {
+            if wave.is_empty() {
+                return;
+            }
+            let mid = area.y + h / 2;
+            let amp = h as f32 * 0.5;
+            let mut last: Option<i32> = None;
+            for x in area.x..area.right() {
+                let k = ((x - area.x) as usize * wave.len() / area.w as usize).min(wave.len() - 1);
+                let y = mid - ((wave[k] * 1.4).clamp(-1.0, 1.0) * amp) as i32;
+                let (a, b) = last.map_or((y, y), |l| (l.min(y), l.max(y)));
+                c.fill(Rect::new(x, a - u / 2, 1, b - a + u), GREEN);
+                last = Some(y);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The full-screen visualizer.
+pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool) {
+    c.reset_clip();
+    let (w, h) = (c.w, c.h);
+    c.fill(Rect::new(0, 0, w, h), rgb(4, 5, 10));
+    let area = Rect::ltrb(w / 16, h / 9, w - w / 16, h - h / 4);
+    let u = (h / 300).max(2);
+    c.set_clip(area);
+    draw_vis(c, area, st.vis_style, &st.fbars, &st.fpeaks, &st.wave, u);
+    c.reset_clip();
+
+    let px = (h as f32 / 24.0).max(14.0);
+    let base = h - h / 8;
+    let title = match st.current.and_then(|i| st.list.get(i)) {
+        Some(e) => e.title.clone(),
+        None => "SnazzAMP".to_string(),
+    };
+    let pos = st.engine.position();
+    let clock = match (st.play, st.duration()) {
+        (Play::Stopped, _) => String::new(),
+        (_, Some(d)) => format!("{} / {}", fmt_time(pos), fmt_time(d)),
+        _ => fmt_time(pos),
+    };
+    let cw = fonts.width(true, &clock, px * 0.8);
+    c.set_clip(Rect::ltrb(area.x, 0, area.right() - cw as i32 - (px as i32), h));
+    fonts.draw(c, true, &title, px, area.x as f32, base, rgb(232, 234, 246));
+    c.reset_clip();
+    fonts.draw(c, true, &clock, px * 0.8, area.right() as f32 - cw, base, GREEN);
+    // progress line
+    let line = Rect::new(area.x, base + (px * 0.55) as i32, area.w, u);
+    c.fill(line, rgb(40, 42, 66));
+    if let (true, Some(d)) = (st.play != Play::Stopped, st.duration()) {
+        if d > 0.0 {
+            c.fill(
+                Rect::new(line.x, line.y, (line.w as f64 * (pos / d).clamp(0.0, 1.0)) as i32, u),
+                GREEN,
+            );
+        }
+    }
+    if hint {
+        let name = VIS_STYLES[(st.vis_style as usize).min(VIS_STYLES.len() - 1)];
+        let text = format!("{name}   -   click: next style   -   Esc: close");
+        let hp = px * 0.5;
+        let tw = fonts.width(false, &text, hp);
+        fonts.draw(c, false, &text, hp, (w as f32 - tw) / 2.0, h / 16, LABEL);
+    }
+}
+
+// ------------------------------------------------------------------ about
+
+pub const ABOUT_URL: &str = "https://github.com/abelbrata/snazzamp";
+
+pub struct AboutGeo {
+    pub size: (i32, i32),
+    pub link: Rect,
+    pub ok: Rect,
+    pub close: Rect,
+}
+
+pub fn about_geo(skin: &Skin) -> AboutGeo {
+    AboutGeo {
+        size: (skin.s(780), skin.s(500)),
+        link: skin.r(Rect::ltrb(246, 278, 740, 314)),
+        ok: skin.r(Rect::ltrb(320, 412, 460, 466)),
+        close: skin.r(Rect::ltrb(722, 8, 772, 50)),
+    }
+}
+
+pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, hover_link: bool, ok_down: bool) {
+    c.reset_clip();
+    let sc = skin.scale;
+    let s = |v: i32| skin.s(v);
+    let (w, h) = (c.w, c.h);
+    let g = about_geo(skin);
+    // panel in the colours of the skin
+    let lut: Vec<u32> = (0..h)
+        .map(|y| lerp_color((56.0, 58.0, 92.0), (30.0, 31.0, 50.0), y as f32 / h as f32))
+        .collect();
+    c.strip(0, w, 0, h, &lut, 0);
+    let (edge, line) = (rgb(8, 8, 14), rgb(150, 152, 204));
+    let b = s(3).max(1);
+    for (r, col) in [
+        (Rect::new(0, 0, w, b), edge),
+        (Rect::new(0, h - b, w, b), edge),
+        (Rect::new(0, 0, b, h), edge),
+        (Rect::new(w - b, 0, b, h), edge),
+        (Rect::new(s(14), s(56), w - s(28), s(2).max(1)), line),
+        (Rect::new(s(14), h - s(16), w - s(28), s(2).max(1)), line),
+        (Rect::new(s(14), s(56), s(2).max(1), h - s(72)), line),
+        (Rect::new(w - s(16), s(56), s(2).max(1), h - s(72)), line),
+    ] {
+        c.fill(r, col);
+    }
+    // title bar: gold lines left and right of the caption, like the other windows
+    let caption = "ABOUT";
+    let cp = 34.0 * sc;
+    let cw = fonts.width(true, caption, cp);
+    let cx = (w as f32 - cw) / 2.0;
+    text_mid(fonts, c, true, caption, cp, cx, s(29), rgb(255, 255, 255));
+    for (y, col) in [(22, rgb(250, 226, 150)), (32, rgb(222, 176, 84))] {
+        c.fill(Rect::ltrb(s(24), s(y), cx as i32 - s(18), s(y + 6)), col);
+        c.fill(
+            Rect::ltrb((cx + cw) as i32 + s(18), s(y), g.close.x - s(8), s(y + 6)),
+            col,
+        );
+    }
+    let xp = 40.0 * sc;
+    let xw = fonts.width(true, "x", xp);
+    text_mid(
+        fonts,
+        c,
+        true,
+        "x",
+        xp,
+        g.close.cx() as f32 - xw / 2.0,
+        g.close.cy() - s(4),
+        rgb(255, 160, 30),
+    );
+
+    c.blit(icon, s(70), s(104));
+    let x = s(246) as f32;
+    text_mid(fonts, c, true, "SnazzAMP", 62.0 * sc, x, s(124), rgb(255, 255, 255));
+    let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+    text_mid(fonts, c, true, version, 28.0 * sc, x, s(178), GREEN);
+    text_mid(
+        fonts,
+        c,
+        false,
+        "Player, equalizer and playlist that",
+        26.0 * sc,
+        x,
+        s(222),
+        LABEL,
+    );
+    text_mid(
+        fonts,
+        c,
+        false,
+        "snap together like magnets.",
+        26.0 * sc,
+        x,
+        s(252),
+        LABEL,
+    );
+    let link = ABOUT_URL.trim_start_matches("https://");
+    let col = if hover_link { rgb(160, 255, 160) } else { GREEN };
+    let end = text_mid(fonts, c, false, link, 27.0 * sc, x, g.link.cy(), col);
+    c.fill(
+        Rect::new(x as i32, g.link.cy() + s(15), (end - x) as i32, s(2).max(1)),
+        col,
+    );
+    text_mid(
+        fonts,
+        c,
+        false,
+        "Free and open source, MIT License.",
+        24.0 * sc,
+        x,
+        s(342),
+        LABEL,
+    );
+    text_mid(
+        fonts,
+        c,
+        false,
+        "Copyright (c) 2026 Abel Brata",
+        24.0 * sc,
+        x,
+        s(372),
+        LABEL,
+    );
+
+    // OK button
+    c.fill(g.ok, rgb(186, 196, 208));
+    let e = s(4).max(1);
+    c.fill(Rect::new(g.ok.x, g.ok.y, g.ok.w, e), rgb(240, 246, 250));
+    c.fill(Rect::new(g.ok.x, g.ok.y, e, g.ok.h), rgb(240, 246, 250));
+    c.fill(Rect::new(g.ok.x, g.ok.bottom() - e, g.ok.w, e), rgb(84, 90, 108));
+    c.fill(Rect::new(g.ok.right() - e, g.ok.y, e, g.ok.h), rgb(84, 90, 108));
+    let ow = fonts.width(true, "OK", 30.0 * sc);
+    text_mid(
+        fonts,
+        c,
+        true,
+        "OK",
+        30.0 * sc,
+        g.ok.cx() as f32 - ow / 2.0,
+        g.ok.cy(),
+        rgb(16, 18, 28),
+    );
+    if ok_down {
+        c.press(g.ok, s(3).max(1));
+    }
 }
