@@ -1,11 +1,21 @@
 //! Where everything sits on the skin.  All numbers are in the pixels of
 //! assets/layout-empty.png (998 wide), relative to the top-left of each window.
+use std::path::{Path, PathBuf};
+
 use crate::gfx::{decode, to_image, to_sprite, Image, Rect, Sprite};
 
 pub const W: i32 = 998;
 pub const MAIN_H: i32 = 421;
 pub const EQ_H: i32 = 421;
 pub const PL_H: i32 = 734;
+pub const RD_H: i32 = 734;
+/// height of the player in mini mode (title bar only)
+pub const MINI_H: i32 = 58;
+pub const MINI_CLOCK: Rect = Rect::ltrb(66, 11, 168, 43);
+pub const MINI_TITLE: Rect = Rect::ltrb(180, 11, 648, 43);
+/// the small transport buttons of the playlist window, reused in mini mode
+pub const MINI_SRC: Rect = Rect::ltrb(462, 662, 680, 702);
+pub const MINI_AT: (i32, i32) = (660, 7);
 
 // ---- main window
 pub const M_MENU: Rect = Rect::ltrb(12, 8, 54, 46);
@@ -23,6 +33,7 @@ pub const M_KBPS: Rect = Rect::ltrb(392, 148, 459, 184);
 pub const M_KHZ: Rect = Rect::ltrb(557, 148, 608, 184);
 pub const M_MONO: Rect = Rect::ltrb(783, 152, 864, 184);
 pub const M_STEREO: Rect = Rect::ltrb(872, 152, 964, 184);
+pub const M_RADIO: Rect = Rect::ltrb(672, 148, 773, 184);
 pub const M_VOL: Rect = Rect::ltrb(393, 223, 628, 230);
 pub const M_BAL: Rect = Rect::ltrb(652, 223, 773, 230);
 pub const M_EQBTN: Rect = Rect::ltrb(793, 209, 872, 245);
@@ -86,6 +97,100 @@ pub const P_TIME: Rect = Rect::ltrb(684, 668, 804, 696);
 pub const P_OPTS: Rect = Rect::ltrb(826, 616, 919, 681);
 pub const P_GRIP: Rect = Rect::ltrb(924, 652, 984, 712);
 
+// ---- radio (numbers in the pixels of assets/skin/radio.png; bottom parts follow the bottom edge)
+pub const R_MENU: Rect = Rect::ltrb(14, 4, 48, 38);
+pub const R_CLOSE: Rect = Rect::ltrb(950, 4, 984, 38);
+pub const R_FIELD: Rect = Rect::ltrb(23, 62, 704, 97);
+pub const R_SEARCH: Rect = Rect::ltrb(722, 60, 839, 100);
+pub const R_COUNTRY: Rect = Rect::ltrb(23, 130, 141, 170);
+pub const R_GENRE: Rect = Rect::ltrb(151, 130, 252, 170);
+pub const R_FAV: Rect = Rect::ltrb(262, 130, 387, 170);
+pub const R_LIST_X0: i32 = 23;
+pub const R_LIST_X1: i32 = 953;
+pub const R_LIST_TOP: i32 = 197;
+pub const R_LIST_BOTTOM: i32 = 618;
+pub const R_SLICE_TOP: i32 = 240;
+pub const R_SLICE_MID: i32 = 400;
+pub const R_SLICE_BOTTOM: i32 = 590;
+pub const R_ROW: i32 = 44;
+pub const R_PLAY: Rect = Rect::ltrb(23, 650, 103, 688);
+pub const R_ADD: Rect = Rect::ltrb(111, 650, 181, 688);
+pub const R_ADDALL: Rect = Rect::ltrb(189, 650, 322, 688);
+pub const R_STATUS: Rect = Rect::ltrb(341, 652, 660, 687);
+pub const R_GRIP: Rect = Rect::ltrb(936, 670, 994, 728);
+
+/// Every picture of a skin: its file name (without ".png") and the built-in picture.
+pub const PIECES: &[(&str, &[u8])] = &[
+    ("main", include_bytes!("../assets/skin/main.png")),
+    ("eq", include_bytes!("../assets/skin/eq.png")),
+    ("pl", include_bytes!("../assets/skin/pl.png")),
+    ("radio", include_bytes!("../assets/skin/radio.png")),
+    ("handle_seek", include_bytes!("../assets/skin/handle_seek.png")),
+    ("handle_vol", include_bytes!("../assets/skin/handle_vol.png")),
+    ("handle_eq", include_bytes!("../assets/skin/handle_eq.png")),
+    ("handle_scroll", include_bytes!("../assets/skin/handle_scroll.png")),
+    ("icon", include_bytes!("../assets/skin/icon.png")),
+    ("rb_search", include_bytes!("../assets/skin/rb_search.png")),
+    ("rb_country", include_bytes!("../assets/skin/rb_country.png")),
+    ("rb_genre", include_bytes!("../assets/skin/rb_genre.png")),
+    ("rb_favorites", include_bytes!("../assets/skin/rb_favorites.png")),
+    (
+        "rb_favorites_down",
+        include_bytes!("../assets/skin/rb_favorites_down.png"),
+    ),
+    ("rb_play", include_bytes!("../assets/skin/rb_play.png")),
+    ("rb_add", include_bytes!("../assets/skin/rb_add.png")),
+    ("rb_addall", include_bytes!("../assets/skin/rb_addall.png")),
+    ("rb_menu", include_bytes!("../assets/skin/rb_menu.png")),
+    ("rb_close", include_bytes!("../assets/skin/rb_close.png")),
+    ("rb_radio_off", include_bytes!("../assets/skin/rb_radio_off.png")),
+    ("rb_radio_on", include_bytes!("../assets/skin/rb_radio_on.png")),
+];
+
+/// A skin's own picture if it has a readable one, else the built-in picture.
+fn piece(dir: Option<&Path>, name: &str) -> image::RgbaImage {
+    let own = dir
+        .and_then(|d| std::fs::read(d.join(format!("{name}.png"))).ok())
+        .and_then(|bytes| image::load_from_memory(&bytes).ok());
+    match own {
+        Some(img) => img.to_rgba8(),
+        None => decode(PIECES.iter().find(|p| p.0 == name).expect("skin piece").1),
+    }
+}
+
+/// Where skins are looked for: "skins" beside the program, and in the settings folder.
+pub fn skin_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        v.push(d.join("skins"));
+    }
+    if let Some(d) = crate::state::config_dir() {
+        let d = d.join("skins");
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
+}
+
+/// Skins on this computer: every folder in a skins folder that holds a picture.
+pub fn list() -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = Vec::new();
+    for root in skin_dirs() {
+        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let has = PIECES.iter().any(|n| p.join(format!("{}.png", n.0)).is_file());
+            if p.is_dir() && has && !v.iter().any(|x| x.0.eq_ignore_ascii_case(&name)) {
+                v.push((name, p));
+            }
+        }
+    }
+    v.sort_by_key(|x| x.0.to_lowercase());
+    v
+}
+
 pub struct Skin {
     pub scale: f32,
     pub main: Image,
@@ -96,23 +201,48 @@ pub struct Skin {
     pub eqh: Sprite,
     pub scroll: Sprite,
     pub icon: Image,
+    pub radio: Image,
+    /// SEARCH, COUNTRY, GENRE, FAVORITES, PLAY, ADD, ADD ALL
+    pub rb: [Sprite; 7],
+    pub rb_fav_on: Sprite,
+    pub tb_menu: Sprite,
+    pub tb_close: Sprite,
+    pub radio_off: Sprite,
+    pub radio_on: Sprite,
 }
 
 impl Skin {
-    pub fn new(scale: f32) -> Skin {
+    /// Builds the skin at a scale.  Pictures found in `dir` replace the built-in ones.
+    pub fn new(scale: f32, dir: Option<&Path>) -> Skin {
         let s = |v: i32| (v as f32 * scale).round() as i32;
-        let pic = |bytes: &[u8], h: i32| to_image(&decode(bytes), s(W), s(h));
-        let spr = |bytes: &[u8], w: i32, h: i32| to_sprite(&decode(bytes), s(w), s(h));
+        let pic = |name: &str, h: i32| to_image(&piece(dir, name), s(W), s(h));
+        let spr = |name: &str, r: Rect| to_sprite(&piece(dir, name), s(r.w), s(r.h));
+        let size = |w: i32, h: i32| Rect::new(0, 0, w, h);
         Skin {
             scale,
-            main: pic(include_bytes!("../assets/skin/main.png"), MAIN_H),
-            eq: pic(include_bytes!("../assets/skin/eq.png"), EQ_H),
-            pl: pic(include_bytes!("../assets/skin/pl.png"), PL_H),
-            seek: spr(include_bytes!("../assets/skin/handle_seek.png"), 112, 34),
-            vol: spr(include_bytes!("../assets/skin/handle_vol.png"), 46, 27),
-            eqh: spr(include_bytes!("../assets/skin/handle_eq.png"), 31, 42),
-            scroll: spr(include_bytes!("../assets/skin/handle_scroll.png"), 22, 70),
-            icon: to_image(&decode(include_bytes!("../assets/skin/icon.png")), s(130), s(130)),
+            main: pic("main", MAIN_H),
+            eq: pic("eq", EQ_H),
+            pl: pic("pl", PL_H),
+            seek: spr("handle_seek", size(112, 34)),
+            vol: spr("handle_vol", size(46, 27)),
+            eqh: spr("handle_eq", size(31, 42)),
+            scroll: spr("handle_scroll", size(22, 70)),
+            icon: to_image(&piece(dir, "icon"), s(130), s(130)),
+            radio: pic("radio", RD_H),
+            rb: [
+                spr("rb_search", R_SEARCH),
+                spr("rb_country", R_COUNTRY),
+                spr("rb_genre", R_GENRE),
+                spr("rb_favorites", R_FAV),
+                spr("rb_play", R_PLAY),
+                spr("rb_add", R_ADD),
+                spr("rb_addall", R_ADDALL),
+            ],
+            rb_fav_on: spr("rb_favorites_down", R_FAV),
+            tb_menu: spr("rb_menu", R_MENU),
+            tb_close: spr("rb_close", R_CLOSE),
+            radio_off: spr("rb_radio_off", M_RADIO),
+            radio_on: spr("rb_radio_on", M_RADIO),
         }
     }
     /// Skin pixels to screen pixels.

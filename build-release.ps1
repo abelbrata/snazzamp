@@ -28,6 +28,8 @@ $stage = Join-Path $env:TEMP "snazzamp-portable-stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$stage\SnazzAMP" | Out-Null
 Copy-Item target\release\snazzamp.exe "$stage\SnazzAMP\SnazzAMP.exe"
+# the extra skins travel beside the exe
+Copy-Item skins "$stage\SnazzAMP\skins" -Recurse
 @"
 SnazzAMP $version - portable copy
 

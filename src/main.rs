@@ -1,13 +1,15 @@
 #![windows_subsystem = "windows"]
 #![allow(clippy::too_many_arguments)]
-//! SnazzAMP: three skinned windows (player, equalizer, playlist) that stick
+//! SnazzAMP: skinned windows (player, equalizer, playlist, radio) that stick
 //! to each other like magnets.
 
 mod audio;
 mod draw;
 mod gfx;
 mod midi;
+mod net;
 mod skin;
+mod smtc;
 mod state;
 mod win;
 
@@ -18,14 +20,14 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
-use draw::{controls, pl_geo, pl_limits, slider_val, EQ, MAIN, PL};
+use draw::{controls, pl_geo, pl_limits, rd_geo, rd_limits, slider_val, EQ, MAIN, PL, RD};
 use gfx::{Canvas, Fonts, Rect};
 use skin::Skin;
 use state::{Config, Hit, Play, State};
@@ -33,6 +35,8 @@ use win::MenuItem;
 
 /// How close (screen pixels) an edge must come before it snaps.
 const SNAP: i32 = 14;
+/// Number of skinned windows.
+const NW: usize = 4;
 const SCALES: [f32; 5] = [0.4, 0.5, 0.625, 0.75, 1.0];
 
 struct Opts {
@@ -51,6 +55,30 @@ struct Opts {
     about: bool,
     full: bool,
     vis: Option<u8>,
+    /// test mode: jump to the last seconds of every track, to run through a whole list
+    ends: bool,
+    /// test mode: reconnect the sound output after this many seconds
+    reopen: Option<f32>,
+    /// test mode: open the radio window and search for this
+    radio: Option<String>,
+    /// test mode: play the first station found
+    radio_play: bool,
+    /// test mode: seconds of crossfade
+    xfade: Option<u32>,
+    /// test mode: start in mini mode / with the track info window
+    mini: bool,
+    info: bool,
+    /// test mode: record the station into this folder
+    record: Option<PathBuf>,
+    /// add the files to the list instead of replacing it
+    enqueue: bool,
+    /// test mode: use the snapshot folder for the "only one SnazzAMP" notes
+    single: bool,
+    /// test mode: a skin folder, and a folder to write the skin template to
+    skin: Option<PathBuf>,
+    template: Option<PathBuf>,
+    /// test mode: look for an update as if this were the given version
+    update_test: Option<String>,
 }
 
 struct Win {
@@ -150,7 +178,7 @@ struct Press {
     win: usize,
     hit: Hit,
     cursor0: (i32, i32),
-    pos0: [(i32, i32); 3],
+    pos0: [(i32, i32); NW],
     group: Vec<usize>,
     h0: i32,
     inside: bool,
@@ -207,13 +235,17 @@ struct App {
     st: State,
     skin: Skin,
     fonts: Fonts,
-    cursor: [(i32, i32); 3],
+    cursor: [(i32, i32); NW],
     press: Option<Press>,
     mods: ModifiersState,
     last_click: Option<(Instant, usize)>,
     next_tick: Instant,
     started: Instant,
     pl_h: i32,
+    rd_h: i32,
+    radio: net::Radio,
+    radio_click: Option<(Instant, usize)>,
+    ticks: u64,
     last_sec: u64,
     snapshot_done: bool,
     /// self test: stands in for the real mouse position
@@ -229,15 +261,109 @@ struct App {
     full_opened: Instant,
     last_vis_click: Option<Instant>,
     list_drag: Option<ListDrag>,
+    ends_at: Option<u64>,
+    /// the player shows only its title bar
+    mini: bool,
+    last_title_click: Option<Instant>,
+    /// the track info window, what it shows, and the cover scaled for it
+    info_win: Option<Win>,
+    info_rows: Vec<(String, String)>,
+    info_cover: Option<gfx::Image>,
+    info_cursor: (i32, i32),
+    /// cover of the playing track for the full-screen visualizer: (file, picture)
+    full_cover: Option<(PathBuf, Option<gfx::Image>)>,
+    smtc: Option<smtc::Smtc>,
+    record_done: bool,
+    /// set while this is the one running SnazzAMP: other starts leave notes here
+    instance: Option<Instance>,
+    last_open: Option<Instant>,
+    skin_name: String,
+    skin_dir: Option<PathBuf>,
+    check_updates: bool,
+    update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// a newer version that GitHub offers
+    update: Option<String>,
+}
+
+/// Only one SnazzAMP runs.  A second start writes what it was asked to open
+/// into the inbox folder and leaves; the running one picks the note up.
+struct Instance {
+    _lock: std::fs::File,
+    inbox: PathBuf,
+}
+
+enum Claim {
+    Mine(Instance),
+    /// another SnazzAMP runs and has been told
+    Other,
+    /// the folder cannot be used: run without this
+    None,
+}
+
+fn claim_instance(dir: &std::path::Path, opts: &Opts) -> Claim {
+    use std::os::windows::fs::OpenOptionsExt;
+    let inbox = dir.join("inbox");
+    if std::fs::create_dir_all(&inbox).is_err() {
+        return Claim::None;
+    }
+    // the file stays open, unshared, for as long as this program lives
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join("instance.lock"));
+    match lock {
+        Ok(f) => {
+            // notes nobody read are old
+            if let Ok(rd) = std::fs::read_dir(&inbox) {
+                for e in rd.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+            Claim::Mine(Instance { _lock: f, inbox })
+        }
+        // 32 = "the file is used by another program"
+        Err(e) if e.raw_os_error() == Some(32) => {
+            let verb = match (opts.paths.is_empty(), opts.enqueue) {
+                (true, _) => "show",
+                (false, true) => "enqueue",
+                (false, false) => "open",
+            };
+            let mut note = verb.to_string();
+            for p in &opts.paths {
+                let full = if net::is_url(p) {
+                    p.clone()
+                } else {
+                    std::path::absolute(p).unwrap_or_else(|_| p.clone())
+                };
+                note += &format!("\n{}", full.to_string_lossy());
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let name = format!("{stamp:032}-{}", std::process::id());
+            let tmp = inbox.join(format!("{name}.tmp"));
+            // written under another name first, so that a half note is never read
+            if std::fs::write(&tmp, note).is_ok() && std::fs::rename(&tmp, inbox.join(format!("{name}.txt"))).is_ok() {
+                Claim::Other
+            } else {
+                Claim::None
+            }
+        }
+        Err(_) => Claim::None,
+    }
 }
 
 impl App {
-    fn sizes(&self) -> [(i32, i32); 3] {
+    fn sizes(&self) -> [(i32, i32); NW] {
         let w = self.skin.s(skin::W);
+        let main_h = if self.mini { skin::MINI_H } else { skin::MAIN_H };
         [
-            (w, self.skin.s(skin::MAIN_H)),
+            (w, self.skin.s(main_h)),
             (w, self.skin.s(skin::EQ_H)),
             (w, self.pl_h),
+            (w, self.rd_h),
         ]
     }
 
@@ -253,7 +379,7 @@ impl App {
         }
     }
     fn mark_all(&self) {
-        for i in 0..3 {
+        for i in 0..NW {
             self.mark(i);
         }
     }
@@ -262,7 +388,7 @@ impl App {
         let sizes = self.sizes();
         let (cx, cy) = win::cursor_pos();
         let work = win::work_area(cx, cy);
-        let mut pos = [(0, 0); 3];
+        let mut pos = [(0, 0); NW];
         let saved = self.cfg.pos[MAIN];
         let saved_ok = self.cfg.has_pos && {
             let w = win::work_area(saved[0], saved[1]);
@@ -273,18 +399,30 @@ impl App {
                 pos[i] = (self.cfg.pos[i][0], self.cfg.pos[i][1]);
             }
         } else {
-            let total = sizes[0].1 + sizes[1].1 + sizes[2].1;
-            let x = work.x + (work.w / 12).max(20);
+            // player above equalizer, the playlist beside them
+            let total = sizes[0].1 + sizes[1].1;
+            let x = work.x + ((work.w - 2 * sizes[0].0) / 2).max(0);
             let y = work.y + ((work.h - total) / 2).max(0);
-            pos = [(x, y), (x, y + sizes[0].1), (x, y + sizes[0].1 + sizes[1].1)];
+            pos = [(x, y), (x, y + sizes[0].1), (x + sizes[0].0, y), (0, 0)];
         }
+        // the radio window starts under the playlist if there is room, else over it
+        pos[RD] = if saved_ok && self.cfg.radio_has_pos {
+            (self.cfg.radio_pos[0], self.cfg.radio_pos[1])
+        } else {
+            let p = Rect::new(pos[PL].0, pos[PL].1, sizes[PL].0, sizes[PL].1);
+            if p.right() + sizes[RD].0 <= work.right() {
+                (p.right(), p.y)
+            } else {
+                (p.x, p.y)
+            }
+        };
         let icon = {
             let (rgba, w, h) = skin::icon_rgba();
             Icon::from_rgba(rgba, w, h).ok()
         };
-        let titles = ["SnazzAMP", "SnazzAMP Equalizer", "SnazzAMP Playlist"];
+        let titles = ["SnazzAMP", "SnazzAMP Equalizer", "SnazzAMP Playlist", "SnazzAMP Radio"];
         let mut owner = 0isize;
-        for i in 0..3 {
+        for i in 0..NW {
             let mut attrs = Window::default_attributes()
                 .with_title(titles[i])
                 .with_decorations(false)
@@ -317,7 +455,11 @@ impl App {
                 canvas: Canvas::new(sizes[i].0, sizes[i].1),
                 pos: pos[i],
                 size: sizes[i],
-                visible: i == MAIN || self.cfg.visible[i],
+                visible: match i {
+                    MAIN => true,
+                    RD => self.cfg.radio_visible,
+                    _ => self.cfg.visible[i],
+                },
                 hwnd,
             });
         }
@@ -331,13 +473,20 @@ impl App {
     }
 
     fn redraw(&mut self, i: usize) {
-        let vis = [self.wins[0].visible, self.wins[1].visible, self.wins[2].visible];
+        let vis = [
+            self.wins[0].visible,
+            self.wins[1].visible,
+            self.wins[2].visible,
+            self.wins[3].visible,
+        ];
+        let caret = self.wins[RD].window.has_focus() && (self.ticks / 16).is_multiple_of(2);
         let App {
             wins,
             st,
             skin,
             fonts,
             press,
+            radio,
             ..
         } = self;
         let w = &mut wins[i];
@@ -349,6 +498,11 @@ impl App {
         match i {
             MAIN => draw::draw_main(&mut w.canvas, st, skin, fonts, vis, pressed),
             EQ => draw::draw_eq(&mut w.canvas, st, skin, pressed),
+            RD => {
+                radio.rows = rd_geo(skin, ch).rows;
+                radio.clamp_scroll();
+                draw::draw_radio(&mut w.canvas, radio, st, skin, fonts, pressed, caret);
+            }
             _ => {
                 st.rows = pl_geo(skin, ch).rows;
                 st.clamp_scroll();
@@ -356,6 +510,281 @@ impl App {
             }
         }
         present(w);
+    }
+
+    /// Notes from other starts of SnazzAMP: files to open or to add.
+    fn tick_inbox(&mut self) {
+        let Some(inst) = &self.instance else { return };
+        let Ok(rd) = std::fs::read_dir(&inst.inbox) else { return };
+        let mut notes: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+            .collect();
+        notes.sort();
+        for note in notes {
+            let Ok(text) = std::fs::read_to_string(&note) else {
+                continue;
+            };
+            let _ = std::fs::remove_file(&note);
+            let mut lines = text.lines();
+            let verb = lines.next().unwrap_or("");
+            let paths: Vec<PathBuf> = lines.filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect();
+            // Explorer starts the program once per chosen file: the ones that
+            // follow the first within a moment belong to the same choice
+            let follows = self.last_open.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            match verb {
+                "open" if !follows => {
+                    self.replace_and_play(&paths);
+                    self.last_open = Some(Instant::now());
+                }
+                "open" => {
+                    self.st.add_paths(&paths);
+                    self.last_open = Some(Instant::now());
+                }
+                "enqueue" => {
+                    let first = self.st.add_paths(&paths);
+                    if let (Some(i), Play::Stopped, true) = (first, self.st.play, self.st.station.is_none()) {
+                        if i == 0 {
+                            self.st.play_index(0, 1);
+                        }
+                    }
+                }
+                _ => {
+                    let w = &self.wins[MAIN].window;
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+            }
+            self.mark_all();
+        }
+    }
+
+    // --------------------------------------------------------------- skins
+
+    fn set_skin(&mut self, name: &str, dir: Option<PathBuf>) {
+        self.skin_name = name.to_string();
+        self.skin_dir = dir;
+        self.skin = Skin::new(self.skin.scale, self.skin_dir.as_deref());
+        self.mark_all();
+    }
+
+    fn my_skins_dir() -> Option<PathBuf> {
+        state::config_dir().map(|d| d.join("skins"))
+    }
+
+    /// Writes a skin to start from: every picture of the built-in skin, a
+    /// "guide" picture per window with all buttons and areas marked, and a text
+    /// that explains it.
+    fn export_skin_template(&mut self, dir: &std::path::Path) -> bool {
+        let guide = dir.join("guide");
+        if std::fs::create_dir_all(&guide).is_err() {
+            return false;
+        }
+        let mut ok = true;
+        for (name, bytes) in skin::PIECES {
+            ok &= std::fs::write(dir.join(format!("{name}.png")), bytes).is_ok();
+        }
+        let sk = Skin::new(1.0, None);
+        let wins = [
+            (MAIN, "main", skin::MAIN_H),
+            (EQ, "eq", skin::EQ_H),
+            (PL, "pl", skin::PL_H),
+            (RD, "radio", skin::RD_H),
+        ];
+        for (win, name, h) in wins {
+            let mut c = Canvas::new(skin::W, h);
+            draw::draw_guide(&mut c, win, &sk, &mut self.fonts);
+            ok &= save_png(&c, &guide.join(format!("{name}.png")));
+        }
+        ok &= std::fs::write(dir.join("README.txt"), SKIN_README).is_ok();
+        ok
+    }
+
+    fn create_skin_template(&mut self) {
+        let Some(root) = Self::my_skins_dir() else { return };
+        let mut dir = root.join("My Skin");
+        let mut n = 2;
+        while dir.exists() {
+            dir = root.join(format!("My Skin {n}"));
+            n += 1;
+        }
+        if self.export_skin_template(&dir) {
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+            self.st.message = Some(format!("Skin template \"{name}\" created - choose it in the Skin menu"));
+        } else {
+            self.st.message = Some("Could not write the skin template".into());
+        }
+    }
+
+    /// Media keys, and what Windows' media panel shows.
+    fn tick_media(&mut self) {
+        let Some(m) = self.smtc.as_mut() else { return };
+        let mut keys = Vec::new();
+        while let Some(k) = m.poll() {
+            keys.push(k);
+        }
+        let playing = self.st.play == Play::Playing;
+        for k in keys {
+            match k {
+                smtc::MediaKey::Play if !playing => self.st.play(),
+                smtc::MediaKey::Pause if playing => self.st.pause(),
+                smtc::MediaKey::Play | smtc::MediaKey::Pause => {}
+                smtc::MediaKey::Stop => self.st.stop(),
+                smtc::MediaKey::Next => self.st.next(true),
+                smtc::MediaKey::Prev => self.st.prev(),
+            }
+            self.mark_all();
+        }
+        // "Artist - Title" as two fields; for radio the station is the artist
+        let name = self.st.now().map(|e| e.title.clone()).unwrap_or_default();
+        let (title, artist) = match (&self.st.live, self.st.engine.net.is_some()) {
+            (Some(song), true) => (song.clone(), name),
+            _ => match name.split_once(" - ") {
+                Some((a, t)) => (t.to_string(), a.to_string()),
+                None => (name, String::new()),
+            },
+        };
+        let state = match self.st.play {
+            Play::Stopped => 0,
+            Play::Playing => 1,
+            Play::Paused => 2,
+        };
+        if let Some(m) = self.smtc.as_mut() {
+            m.show(&title, &artist, state);
+        }
+    }
+
+    fn recordings_dir() -> PathBuf {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        home.join("Music").join("SnazzAMP Recordings")
+    }
+
+    /// Starts or stops writing the radio station to files.
+    fn toggle_record(&mut self) {
+        match &self.st.engine.net {
+            Some(net) if net.recording() => net.record(None),
+            Some(net) => net.record(Some(self.opts.record.clone().unwrap_or_else(Self::recordings_dir))),
+            None => self.st.message = Some("Recording works while a radio station plays".into()),
+        }
+    }
+
+    /// Mini mode: the player shrinks to its title bar; what hangs under it follows.
+    fn toggle_mini(&mut self) {
+        let group = self.docked_group();
+        let old = self.wins[MAIN].rect();
+        self.mini = !self.mini;
+        let new_h = self.sizes()[MAIN].1;
+        let delta = new_h - old.h;
+        for i in group.into_iter().filter(|i| *i != MAIN) {
+            let p = self.wins[i].pos;
+            if p.1 >= old.bottom() {
+                self.move_to(i, (p.0, p.1 + delta));
+            }
+        }
+        self.wins[MAIN].size.1 = new_h;
+        let _ = self.wins[MAIN]
+            .window
+            .request_inner_size(PhysicalSize::new(old.w as u32, new_h as u32));
+        self.mark_all();
+    }
+
+    // ---------------------------------------------------------- track info
+
+    fn open_info(&mut self, el: &ActiveEventLoop, path: &std::path::Path) {
+        let d = audio::details(path);
+        self.info_rows = d.rows;
+        let side = self.skin.s(340);
+        self.info_cover = d.cover.map(|img| {
+            let k = side as f32 / img.width().max(img.height()).max(1) as f32;
+            let (w, h) = ((img.width() as f32 * k) as i32, (img.height() as f32 * k) as i32);
+            gfx::to_image(&img, w.max(1), h.max(1))
+        });
+        if let Some(w) = &self.info_win {
+            w.window.request_redraw();
+            w.window.focus_window();
+            return;
+        }
+        let size = (self.skin.s(draw::INFO_SIZE.0), self.skin.s(draw::INFO_SIZE.1));
+        let m = self.wins[MAIN].rect();
+        let work = win::work_area(m.x, m.y);
+        let pos = (
+            (m.x + self.skin.s(40)).clamp(work.x, (work.right() - size.0).max(work.x)),
+            (m.y + self.skin.s(70)).clamp(work.y, (work.bottom() - size.1).max(work.y)),
+        );
+        let attrs = Window::default_attributes()
+            .with_title("SnazzAMP Track Info")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_inner_size(PhysicalSize::new(size.0 as u32, size.1 as u32))
+            .with_position(PhysicalPosition::new(pos.0, pos.1))
+            .with_skip_taskbar(true)
+            .with_owner_window(self.wins[MAIN].hwnd);
+        let w = new_win(el, attrs, pos, size);
+        win::square_corners(w.hwnd);
+        if self.st.on_top {
+            w.window.set_window_level(WindowLevel::AlwaysOnTop);
+        }
+        w.window.request_redraw();
+        self.info_win = Some(w);
+    }
+
+    /// Info about the selected playlist row, else about what plays.
+    fn open_info_selected(&mut self, el: &ActiveEventLoop) {
+        let path = self
+            .st
+            .list
+            .iter()
+            .find(|e| e.sel)
+            .or_else(|| self.st.now())
+            .map(|e| e.path.clone());
+        if let Some(p) = path {
+            self.open_info(el, &p);
+        }
+    }
+
+    fn redraw_info(&mut self) {
+        let App {
+            info_win,
+            skin,
+            fonts,
+            info_rows,
+            info_cover,
+            ..
+        } = self;
+        let Some(w) = info_win else { return };
+        if fit_canvas(w) {
+            draw::draw_info(&mut w.canvas, skin, fonts, info_rows, info_cover.as_ref());
+            present(w);
+        }
+    }
+
+    fn info_event(&mut self, event: WindowEvent) {
+        let close = self.skin.r(draw::INFO_CLOSE);
+        let Some(w) = &self.info_win else { return };
+        match event {
+            WindowEvent::CloseRequested => self.info_win = None,
+            WindowEvent::RedrawRequested => self.redraw_info(),
+            WindowEvent::CursorMoved { position, .. } => self.info_cursor = (position.x as i32, position.y as i32),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if close.contains(self.info_cursor.0, self.info_cursor.1) {
+                    self.info_win = None;
+                } else {
+                    let _ = w.window.drag_window();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
+                    self.info_win = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     // ------------------------------------------------- about, full screen
@@ -490,16 +919,28 @@ impl App {
     }
 
     fn redraw_full(&mut self) {
+        // the cover of what plays, fetched once per track
+        let now = self.st.now().map(|e| e.path.clone());
+        if let (Some(w), Some(path)) = (&self.full, now) {
+            if self.full_cover.as_ref().map(|c| &c.0) != Some(&path) {
+                let side = (w.canvas.h / 7).max(16);
+                let img = audio::details(&path).cover.map(|img| gfx::to_image(&img, side, side));
+                self.full_cover = Some((path, img));
+            }
+        }
         let App {
             full,
             st,
             fonts,
             full_opened,
+            full_cover,
             ..
         } = self;
         let Some(w) = full else { return };
         if fit_canvas(w) {
-            draw::draw_full(&mut w.canvas, st, fonts, full_opened.elapsed() < Duration::from_secs(5));
+            let cover = full_cover.as_ref().and_then(|c| c.1.as_ref());
+            let hint = full_opened.elapsed() < Duration::from_secs(5);
+            draw::draw_full(&mut w.canvas, st, fonts, hint, cover);
             present(w);
         }
     }
@@ -511,7 +952,7 @@ impl App {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
-                    self.st.vis_style = (self.st.vis_style + 1) % 4;
+                    self.st.vis_style = draw::vis_step(self.st.vis_style, 1, false);
                     self.full_opened = Instant::now();
                 }
                 (MouseButton::Right, ElementState::Released) => self.toggle_full(el),
@@ -536,7 +977,7 @@ impl App {
         let mut grew = true;
         while grew {
             grew = false;
-            for i in 0..3 {
+            for i in 0..NW {
                 if group.contains(&i) || !self.wins[i].visible {
                     continue;
                 }
@@ -571,7 +1012,7 @@ impl App {
             .iter()
             .map(|&g| Rect::new(pos0[g].0 + dx, pos0[g].1 + dy, self.wins[g].size.0, self.wins[g].size.1))
             .collect();
-        let fixed: Vec<Rect> = (0..3)
+        let fixed: Vec<Rect> = (0..NW)
             .filter(|i| !group.contains(i) && self.wins[*i].visible)
             .map(|i| self.wins[i].rect())
             .collect();
@@ -581,36 +1022,47 @@ impl App {
         }
     }
 
-    fn resize_playlist(&mut self) {
+    /// Pulls the bottom edge of the playlist or the radio window.
+    fn resize_window(&mut self) {
         let Some(p) = &self.press else { return };
+        let i = p.win;
         let (cx, cy) = self.cursor_screen();
-        let (lo, hi) = pl_limits(&self.skin);
-        let mut h = (p.h0 + cy - p.cursor0.1).clamp(lo, hi);
+        let (lo, hi) = if i == RD {
+            rd_limits(&self.skin)
+        } else {
+            pl_limits(&self.skin)
+        };
+        let wanted = (p.h0 + cy - p.cursor0.1).clamp(lo, hi);
+        let mut h = wanted;
         // the bottom edge is magnetic too
-        let me = self.wins[PL].rect();
+        let me = self.wins[i].rect();
         let bottom = me.y + h;
         let mut best = SNAP + 1;
         let mut edges = vec![win::work_area(cx, cy).bottom()];
-        for i in [MAIN, EQ] {
-            if self.wins[i].visible {
-                edges.push(self.wins[i].rect().bottom());
-                edges.push(self.wins[i].rect().y);
+        for j in (0..NW).filter(|j| *j != i) {
+            if self.wins[j].visible {
+                edges.push(self.wins[j].rect().bottom());
+                edges.push(self.wins[j].rect().y);
             }
         }
         for e in edges {
             let d = e - bottom;
-            if d.abs() < best && (lo..=hi).contains(&(h + d)) {
+            if d.abs() < best && (lo..=hi).contains(&(wanted + d)) {
                 best = d.abs();
-                h = (p.h0 + cy - p.cursor0.1).clamp(lo, hi) + d;
+                h = wanted + d;
             }
         }
-        if h != self.pl_h {
-            self.pl_h = h;
-            self.wins[PL].size.1 = h;
-            let _ = self.wins[PL]
+        if h != self.wins[i].size.1 {
+            if i == RD {
+                self.rd_h = h;
+            } else {
+                self.pl_h = h;
+            }
+            self.wins[i].size.1 = h;
+            let _ = self.wins[i]
                 .window
                 .request_inner_size(PhysicalSize::new(me.w as u32, h as u32));
-            self.mark(PL);
+            self.mark(i);
         }
     }
 
@@ -620,10 +1072,11 @@ impl App {
             return;
         }
         self.about = None;
+        self.info_win = None;
         // remember which window hangs under which
-        let mut below = [None; 3];
-        for i in [EQ, PL] {
-            for j in 0..3 {
+        let mut below = [None; NW];
+        for i in [EQ, PL, RD] {
+            for j in 0..NW {
                 let (a, b) = (self.wins[i].rect(), self.wins[j].rect());
                 if i != j && self.wins[i].visible && self.wins[j].visible && a.y == b.bottom() && a.x == b.x {
                     below[i] = Some(j);
@@ -631,13 +1084,15 @@ impl App {
             }
         }
         let design_h = self.pl_h as f32 / old;
-        self.skin = Skin::new(scale);
+        self.skin = Skin::new(scale, self.skin_dir.as_deref());
         let (lo, hi) = pl_limits(&self.skin);
         self.pl_h = ((design_h * scale).round() as i32).clamp(lo, hi);
+        let (lo, hi) = rd_limits(&self.skin);
+        self.rd_h = ((self.rd_h as f32 / old * scale).round() as i32).clamp(lo, hi);
         let sizes = self.sizes();
         let main = self.wins[MAIN].pos;
-        let mut pos = [main; 3];
-        for i in [EQ, PL] {
+        let mut pos = [main; NW];
+        for i in [EQ, PL, RD] {
             let p = self.wins[i].pos;
             let k = scale / old;
             pos[i] = (
@@ -645,14 +1100,14 @@ impl App {
                 main.1 + ((p.1 - main.1) as f32 * k).round() as i32,
             );
         }
-        for _ in 0..2 {
-            for i in [EQ, PL] {
+        for _ in 0..3 {
+            for i in [EQ, PL, RD] {
                 if let Some(j) = below[i] {
                     pos[i] = (pos[j].0, pos[j].1 + sizes[j].1);
                 }
             }
         }
-        for i in 0..3 {
+        for i in 0..NW {
             self.wins[i].size = sizes[i];
             let _ = self.wins[i]
                 .window
@@ -679,14 +1134,28 @@ impl App {
             win: i,
             hit,
             cursor0: self.cursor_screen(),
-            pos0: [self.wins[0].pos, self.wins[1].pos, self.wins[2].pos],
+            pos0: [self.wins[0].pos, self.wins[1].pos, self.wins[2].pos, self.wins[3].pos],
             group,
-            h0: self.wins[PL].size.1,
+            h0: self.wins[i].size.1,
             inside: true,
         });
+        // a double click on the player's title bar switches mini mode
+        if hit == Hit::Drag && i == MAIN && y < self.skin.s(52) {
+            let now = Instant::now();
+            if self
+                .last_title_click
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
+            {
+                self.last_title_click = None;
+                self.press = None;
+                return self.toggle_mini();
+            }
+            self.last_title_click = Some(now);
+        }
         match hit {
             Hit::List => self.list_click(y),
-            Hit::Volume | Hit::Balance | Hit::Seek | Hit::Band(_) | Hit::Scroll => self.on_drag(),
+            Hit::RdList => self.radio_click(y),
+            Hit::Volume | Hit::Balance | Hit::Seek | Hit::Band(_) | Hit::Scroll | Hit::RdScroll => self.on_drag(),
             _ => {}
         }
         self.mark(i);
@@ -698,6 +1167,16 @@ impl App {
         let n = self.st.list.len();
         let ctrl = self.mods.control_key();
         self.list_drag = None;
+        if self.st.find.is_some() {
+            // a click on a match plays it
+            let m = self.st.find_matches();
+            let shown = ((y - g.list.y - g.pad).max(0) / g.row_h) as usize;
+            if let Some(i) = draw::find_row(&m, self.st.find_sel, g.rows, shown) {
+                self.st.find = None;
+                self.st.play_index(i, 0);
+            }
+            return;
+        }
         if row >= n {
             if !ctrl {
                 self.st.list.iter_mut().for_each(|e| e.sel = false);
@@ -743,6 +1222,207 @@ impl App {
         }
     }
 
+    fn radio_row_at(&self, y: i32) -> Option<usize> {
+        let g = rd_geo(&self.skin, self.wins[RD].size.1);
+        let row = self.radio.scroll + ((y - g.list.y - g.pad).max(0) / g.row_h) as usize;
+        (row < self.radio.shown().len()).then_some(row)
+    }
+
+    fn radio_click(&mut self, y: i32) {
+        let row = self.radio_row_at(y);
+        self.radio.sel = row;
+        let Some(row) = row else { return };
+        let now = Instant::now();
+        let double =
+            matches!(self.radio_click, Some((t, r)) if r == row && now.duration_since(t) < Duration::from_millis(450));
+        self.radio_click = if double { None } else { Some((now, row)) };
+        if double {
+            self.play_selected_station();
+        }
+    }
+
+    /// Plays a station straight away; it only goes into the playlist with ADD.
+    fn play_station(&mut self, name: &str, url: &str) {
+        self.st.play_url(name, url);
+        self.mark_all();
+    }
+
+    fn play_selected_station(&mut self) {
+        if let Some(s) = self.radio.selected().cloned() {
+            self.play_station(&s.name, &s.url);
+        }
+    }
+
+    fn toggle_radio(&mut self) {
+        let on = !self.wins[RD].visible;
+        self.set_visible(RD, on);
+        if on {
+            self.wins[RD].window.focus_window();
+            // the first look shows the most popular stations
+            if self.radio.results.is_empty() && !self.radio.busy() && !self.radio.fav_view {
+                self.radio.search();
+            }
+        }
+    }
+
+    /// SEARCH button or Enter: an address is played, anything else is looked up.
+    fn radio_go(&mut self) {
+        let q = self.radio.query.trim().to_string();
+        if net::is_url_str(&q) {
+            self.play_station("", &q);
+        } else {
+            self.radio.search();
+        }
+    }
+
+    fn radio_key(&mut self, el: &ActiveEventLoop, event: &KeyEvent) {
+        let ctrl = self.mods.control_key();
+        let n = self.radio.shown().len();
+        match &event.logical_key {
+            Key::Named(NamedKey::Enter) => self.radio_go(),
+            Key::Named(NamedKey::Backspace) => {
+                self.radio.query.pop();
+            }
+            Key::Named(NamedKey::Escape) => self.radio.query.clear(),
+            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) if n > 0 => {
+                let down = event.logical_key == Key::Named(NamedKey::ArrowDown);
+                let i = match (self.radio.sel, down) {
+                    (None, _) => 0,
+                    (Some(i), true) => (i + 1).min(n - 1),
+                    (Some(i), false) => i.saturating_sub(1),
+                };
+                self.radio.sel = Some(i);
+                if i < self.radio.scroll {
+                    self.radio.scroll = i;
+                } else if i >= self.radio.scroll + self.radio.rows {
+                    self.radio.scroll = i + 1 - self.radio.rows;
+                }
+            }
+            Key::Character(s) if ctrl && s.eq_ignore_ascii_case("v") => {
+                if let Some(t) = win::clipboard_text() {
+                    let line = t.lines().next().unwrap_or("").trim().to_string();
+                    self.radio
+                        .query
+                        .extend(line.chars().filter(|c| !c.is_control()).take(400));
+                }
+            }
+            key if ctrl || matches!(key, Key::Named(NamedKey::F11)) => return self.on_key(el, key),
+            _ => {
+                if let Some(t) = &event.text {
+                    if self.radio.query.chars().count() < 400 {
+                        self.radio.query.extend(t.chars().filter(|c| !c.is_control()));
+                    }
+                }
+            }
+        }
+        self.mark(RD);
+    }
+
+    /// Right click on a playlist row.
+    fn playlist_menu(&mut self, el: &ActiveEventLoop, y: i32) {
+        let g = pl_geo(&self.skin, self.wins[PL].size.1);
+        let row = self.st.scroll + ((y - g.list.y - g.pad).max(0) / g.row_h) as usize;
+        if row >= self.st.list.len() {
+            return self.main_menu(el, PL);
+        }
+        if !self.st.list[row].sel {
+            for (k, e) in self.st.list.iter_mut().enumerate() {
+                e.sel = k == row;
+            }
+        }
+        let queued = self.st.queue_pos(self.st.list[row].id).is_some();
+        let items = [
+            MenuItem::Item(1, "Play"),
+            MenuItem::Item(
+                2,
+                if queued {
+                    "Remove from queue"
+                } else {
+                    "Play next (queue)"
+                },
+            ),
+            MenuItem::Sep,
+            MenuItem::Item(3, "Find in playlist...\tJ"),
+            MenuItem::Item(4, "Remove from list\tDel"),
+            MenuItem::Sep,
+            MenuItem::Item(5, "Track info...\tI"),
+        ];
+        match self.menu(PL, &items) {
+            1 => self.st.play_index(row, 0),
+            2 => self.st.toggle_queue(),
+            3 => self.start_find(),
+            4 => self.st.retain(|e| !e.sel),
+            5 => self.open_info_selected(el),
+            _ => {}
+        }
+    }
+
+    fn start_find(&mut self) {
+        if !self.wins[PL].visible {
+            self.set_visible(PL, true);
+        }
+        self.st.find = Some(String::new());
+        self.st.find_sel = 0;
+        self.wins[PL].window.focus_window();
+    }
+
+    /// Keys while "find in the playlist" is open.
+    fn find_key(&mut self, event: &KeyEvent) {
+        let n = self.st.find_matches().len();
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.st.find = None,
+            Key::Named(NamedKey::Enter) => {
+                let pick = self.st.find_matches().get(self.st.find_sel).copied();
+                self.st.find = None;
+                if let Some(i) = pick {
+                    self.st.play_index(i, 0);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => self.st.find_sel = (self.st.find_sel + 1).min(n.saturating_sub(1)),
+            Key::Named(NamedKey::ArrowUp) => self.st.find_sel = self.st.find_sel.saturating_sub(1),
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(f) = self.st.find.as_mut() {
+                    f.pop();
+                }
+                self.st.find_sel = 0;
+            }
+            _ => {
+                if let (Some(t), Some(f)) = (&event.text, self.st.find.as_mut()) {
+                    if f.chars().count() < 80 && !self.mods.control_key() {
+                        f.extend(t.chars().filter(|c| !c.is_control()));
+                        self.st.find_sel = 0;
+                    }
+                }
+            }
+        }
+        self.mark_all();
+    }
+
+    fn radio_menu(&mut self) {
+        let Some(s) = self.radio.selected().cloned() else {
+            return;
+        };
+        let fav = if self.radio.is_fav(&s) {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        };
+        let items = [
+            MenuItem::Item(1, "Play"),
+            MenuItem::Item(2, "Add to playlist"),
+            MenuItem::Sep,
+            MenuItem::Item(3, fav),
+        ];
+        match self.menu(RD, &items) {
+            1 => self.play_station(&s.name, &s.url),
+            2 => {
+                self.st.add_station(&s.name, &s.url);
+            }
+            3 => self.radio.toggle_fav(&s),
+            _ => {}
+        }
+    }
+
     /// Mouse moved while a button is held.
     fn on_drag(&mut self) {
         let Some(p) = &self.press else { return };
@@ -754,7 +1434,7 @@ impl App {
         let th = sk.s(11).max(4);
         match hit {
             Hit::Drag => return self.drag_windows(),
-            Hit::Grip => return self.resize_playlist(),
+            Hit::Grip => return self.resize_window(),
             Hit::Volume => {
                 let r = sk.r(skin::M_VOL);
                 let v = slider_val(r.x, r.right(), sk.vol.w / 2, x);
@@ -793,6 +1473,13 @@ impl App {
                 let v = slider_val(g.track.y, g.track.bottom(), sk.scroll.h / 2, y);
                 self.st.scroll = (v * max as f32).round() as usize;
             }
+            Hit::RdScroll => {
+                let g = rd_geo(sk, self.wins[RD].size.1);
+                let max = self.radio.shown().len().saturating_sub(g.rows);
+                let v = slider_val(g.track.y, g.track.bottom(), sk.scroll.h / 2, y);
+                self.radio.scroll = (v * max as f32).round() as usize;
+            }
+            Hit::RdList | Hit::RdField => return,
             Hit::List => {
                 // drag the selected rows to a new place
                 let g = pl_geo(sk, self.wins[PL].size.1);
@@ -845,6 +1532,7 @@ impl App {
                 }
             }
             Hit::Drag | Hit::Grip | Hit::Volume | Hit::Balance | Hit::Band(_) | Hit::Scroll => {}
+            Hit::RdList | Hit::RdScroll | Hit::RdField => {}
             hit if p.inside => self.action(el, p.win, hit),
             _ => {}
         }
@@ -864,6 +1552,11 @@ impl App {
                 self.st.eq_changed();
             }
             Hit::Balance => self.st.set_balance(0.0),
+            Hit::RdList => {
+                self.radio.sel = self.radio_row_at(y);
+                self.radio_menu();
+            }
+            Hit::List if self.st.find.is_none() => self.playlist_menu(el, y),
             _ => self.main_menu(el, i),
         }
         self.mark_all();
@@ -899,6 +1592,47 @@ impl App {
             Hit::Eject => self.open_files(),
             Hit::Shuffle => self.st.shuffle = !self.st.shuffle,
             Hit::Repeat => self.st.repeat = !self.st.repeat,
+            Hit::RadioBtn => self.toggle_radio(),
+            Hit::RdSearch => self.radio_go(),
+            Hit::RdCountry => {
+                let items: Vec<MenuItem> = net::COUNTRIES
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (name, _))| MenuItem::Check(k as u32 + 1, name, k == self.radio.country))
+                    .collect();
+                let pick = self.menu(RD, &items);
+                if pick >= 1 {
+                    self.radio.country = pick as usize - 1;
+                    self.radio.search();
+                }
+            }
+            Hit::RdGenre => {
+                let items: Vec<MenuItem> = net::GENRES
+                    .iter()
+                    .enumerate()
+                    .map(|(k, name)| MenuItem::Check(k as u32 + 1, name, k == self.radio.genre))
+                    .collect();
+                let pick = self.menu(RD, &items);
+                if pick >= 1 {
+                    self.radio.genre = pick as usize - 1;
+                    self.radio.search();
+                }
+            }
+            Hit::RdFav => {
+                let on = !self.radio.fav_view;
+                self.radio.show_favs(on);
+            }
+            Hit::RdPlay => self.play_selected_station(),
+            Hit::RdAdd => {
+                if let Some(s) = self.radio.selected().cloned() {
+                    self.st.add_station(&s.name, &s.url);
+                }
+            }
+            Hit::RdAddAll => {
+                for s in self.radio.shown().to_vec() {
+                    self.st.add_station(&s.name, &s.url);
+                }
+            }
             Hit::EqBtn => self.set_visible(EQ, !self.wins[EQ].visible),
             Hit::PlBtn => self.set_visible(PL, !self.wins[PL].visible),
             Hit::TimeDisp => self.st.show_remaining = !self.st.show_remaining,
@@ -909,11 +1643,11 @@ impl App {
                     .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450));
                 if double {
                     // the first click of the pair already went to the next style: take that back
-                    self.st.vis_style = (self.st.vis_style + 4) % 5;
+                    self.st.vis_style = draw::vis_step(self.st.vis_style, -1, true);
                     self.last_vis_click = None;
                     self.toggle_full(el);
                 } else {
-                    self.st.vis_style = (self.st.vis_style + 1) % 5;
+                    self.st.vis_style = draw::vis_step(self.st.vis_style, 1, true);
                     self.last_vis_click = Some(now);
                 }
             }
@@ -950,7 +1684,7 @@ impl App {
                 match self.menu(i, &items) {
                     1 => self.st.retain(|e| !e.sel),
                     2 => self.st.retain(|e| e.sel),
-                    3 => self.st.retain(|e| e.path.exists()),
+                    3 => self.st.retain(|e| net::is_url(&e.path) || e.path.exists()),
                     4 => self.st.retain(|_| false),
                     _ => {}
                 }
@@ -1095,40 +1829,99 @@ impl App {
     }
 
     fn main_menu(&mut self, el: &ActiveEventLoop, i: usize) {
-        let labels: Vec<String> = SCALES
+        let sizes: Vec<String> = SCALES.iter().map(|s| format!("{}%", (s * 200.0).round())).collect();
+        let size_items = sizes
             .iter()
-            .map(|s| format!("Size {}%", (s * 200.0).round()))
+            .enumerate()
+            .map(|(k, l)| MenuItem::Check(20 + k as u32, l, (SCALES[k] - self.skin.scale).abs() < 0.01))
             .collect();
-        let mut items = vec![
+        let mut vis_items: Vec<MenuItem> = draw::VIS_ORDER
+            .iter()
+            .map(|k| MenuItem::Check(30 + *k as u32, draw::VIS_STYLES[*k as usize], self.st.vis_style == *k))
+            .collect();
+        vis_items.extend([MenuItem::Sep, MenuItem::Item(7, "Full screen\tF11")]);
+        let left = self
+            .st
+            .sleep_at
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs() / 60 + 1);
+        let sleep_label = match (left, self.st.sleep_eot) {
+            (Some(m), _) => format!("Sleep timer ({m} min left)"),
+            (None, true) => "Sleep timer (end of track)".to_string(),
+            _ => "Sleep timer".to_string(),
+        };
+        let sleep_items = vec![
+            MenuItem::Check(40, "Off", left.is_none() && !self.st.sleep_eot),
+            MenuItem::Item(41, "15 minutes"),
+            MenuItem::Item(42, "30 minutes"),
+            MenuItem::Item(43, "60 minutes"),
+            MenuItem::Item(44, "90 minutes"),
+            MenuItem::Check(45, "At the end of this track", self.st.sleep_eot),
+        ];
+        const FADES: [u32; 5] = [0, 2, 4, 6, 8];
+        let fade_labels: Vec<String> = FADES
+            .iter()
+            .map(|s| {
+                if *s == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("{s} seconds")
+                }
+            })
+            .collect();
+        let fade_items = fade_labels
+            .iter()
+            .enumerate()
+            .map(|(k, l)| MenuItem::Check(50 + k as u32, l, self.st.crossfade == FADES[k]))
+            .collect();
+        let recording = self.st.engine.net.as_ref().is_some_and(|n| n.recording());
+        let skins = skin::list();
+        let mut skin_items = vec![MenuItem::Check(60, "Built-in", self.skin_name.is_empty())];
+        for (k, (name, _)) in skins.iter().enumerate().take(39) {
+            skin_items.push(MenuItem::Check(61 + k as u32, name, *name == self.skin_name));
+        }
+        skin_items.extend([
+            MenuItem::Sep,
+            MenuItem::Item(58, "Create skin template..."),
+            MenuItem::Item(59, "Open skins folder"),
+        ]);
+        let update_label = self
+            .update
+            .as_ref()
+            .map(|v| format!("Download SnazzAMP {v} (new version)..."));
+        let mut items = Vec::new();
+        if let Some(l) = &update_label {
+            items.extend([MenuItem::Item(17, l), MenuItem::Sep]);
+        }
+        items.extend([
             MenuItem::Item(1, "Open file(s)..."),
             MenuItem::Item(2, "Open folder..."),
+            MenuItem::Item(11, "Open location...\tCtrl+L"),
+            MenuItem::Item(12, "Find in playlist...\tJ"),
             MenuItem::Sep,
             MenuItem::Check(3, "Equalizer", self.wins[EQ].visible),
             MenuItem::Check(4, "Playlist", self.wins[PL].visible),
+            MenuItem::Check(10, "Radio\tCtrl+R", self.wins[RD].visible),
+            MenuItem::Check(13, "Mini mode\tCtrl+M", self.mini),
+            MenuItem::Item(14, "Track info...\tI"),
             MenuItem::Sep,
-        ];
-        for (k, l) in labels.iter().enumerate() {
-            items.push(MenuItem::Check(
-                20 + k as u32,
-                l,
-                (SCALES[k] - self.skin.scale).abs() < 0.01,
-            ));
-        }
-        items.push(MenuItem::Sep);
-        let styles: Vec<String> = draw::VIS_STYLES.iter().map(|n| format!("Visualizer: {n}")).collect();
-        for (k, l) in styles.iter().enumerate() {
-            items.push(MenuItem::Check(30 + k as u32, l, self.st.vis_style as usize == k));
-        }
-        items.extend([
-            MenuItem::Item(7, "Visualizer full screen\tF11"),
+            MenuItem::Sub("Size", size_items),
+            MenuItem::Sub("Skin", skin_items),
+            MenuItem::Sub("Visualizer", vis_items),
+            MenuItem::Sub("Crossfade", fade_items),
+            MenuItem::Sub(&sleep_label, sleep_items),
+            MenuItem::Sep,
+            MenuItem::Check(15, "Record radio", recording),
+            MenuItem::Item(16, "Open recordings folder"),
             MenuItem::Sep,
             MenuItem::Check(5, "Always on top", self.st.on_top),
             MenuItem::Check(6, "Show time remaining", self.st.show_remaining),
             MenuItem::Sep,
+            MenuItem::Check(18, "Check for updates at start", self.check_updates),
             MenuItem::Item(8, "About SnazzAMP..."),
             MenuItem::Item(9, "Exit"),
         ]);
-        match self.menu(i, &items) {
+        let pick = self.menu(i, &items);
+        match pick {
             1 => self.open_files(),
             2 => {
                 if let Some(d) = self.dialog("Open folder").pick_folder() {
@@ -1152,11 +1945,62 @@ impl App {
             7 => self.toggle_full(el),
             8 => self.open_about(el),
             9 => self.quit(el),
-            k if (30..35).contains(&k) => self.st.vis_style = (k - 30) as u8,
+            10 => self.toggle_radio(),
+            11 => self.open_location(),
+            12 => self.start_find(),
+            13 => self.toggle_mini(),
+            14 => self.open_info_selected(el),
+            17 => {
+                let _ = std::process::Command::new("explorer").arg(net::RELEASES_URL).spawn();
+            }
+            18 => self.check_updates = !self.check_updates,
+            58 => self.create_skin_template(),
+            59 => {
+                if let Some(dir) = Self::my_skins_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+            }
+            60 => self.set_skin("", None),
+            61..=99 => {
+                if let Some((name, dir)) = skins.get(pick as usize - 61).cloned() {
+                    self.set_skin(&name, Some(dir));
+                }
+            }
+            15 => self.toggle_record(),
+            16 => {
+                let dir = Self::recordings_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            }
+            40..=45 => {
+                self.st.sleep_at = None;
+                self.st.sleep_eot = false;
+                let minutes = [0, 15, 30, 60, 90];
+                match pick {
+                    41..=44 => {
+                        let secs = minutes[pick as usize - 40] * 60;
+                        self.st.sleep_at = Some(Instant::now() + Duration::from_secs(secs));
+                    }
+                    45 => self.st.sleep_eot = true,
+                    _ => {}
+                }
+            }
+            50..=54 => self.st.crossfade = FADES[pick as usize - 50],
+            k if (30..36).contains(&k) => self.st.vis_style = (k - 30) as u8,
             k if k >= 20 && (k as usize - 20) < SCALES.len() => self.set_scale(SCALES[k as usize - 20]),
             _ => {}
         }
         self.mark_all();
+    }
+
+    /// "Open location": the radio window's field takes a stream address.
+    fn open_location(&mut self) {
+        if !self.wins[RD].visible {
+            self.toggle_radio();
+        }
+        self.radio.query.clear();
+        self.wins[RD].window.focus_window();
     }
 
     fn on_key(&mut self, el: &ActiveEventLoop, key: &Key) {
@@ -1189,6 +2033,11 @@ impl App {
                 ("a", true) => self.st.list.iter_mut().for_each(|e| e.sel = true),
                 ("o", true) | ("l", false) => self.open_files(),
                 ("q", true) => self.quit(el),
+                ("l", true) => self.open_location(),
+                ("j", false) | ("f", true) => self.start_find(),
+                ("m", true) => self.toggle_mini(),
+                ("i", false) => self.open_info_selected(el),
+                ("r", true) => self.toggle_radio(),
                 ("z", false) => self.st.prev(),
                 ("x", false) => {
                     if self.st.play == Play::Playing {
@@ -1220,19 +2069,68 @@ impl App {
                 cfg.visible[i] = self.wins[i].visible;
             }
             cfg.pl_h = (self.pl_h as f32 / self.skin.scale).round() as i32;
+            cfg.radio_h = (self.rd_h as f32 / self.skin.scale).round() as i32;
+            cfg.radio_visible = self.wins[RD].visible;
+            cfg.radio_has_pos = true;
+            cfg.radio_pos = [self.wins[RD].pos.0, self.wins[RD].pos.1];
+            cfg.radio_favs = self.radio.favs.clone();
+            cfg.mini = self.mini;
+            cfg.skin = self.skin_name.clone();
+            cfg.check_updates = self.check_updates;
             self.st.to_config(&mut cfg);
             cfg.save();
         }
         self.about = None;
+        self.info_win = None;
         self.full = None;
         self.st.stop();
         el.exit();
     }
 
     fn tick(&mut self, el: &ActiveEventLoop) {
+        self.ticks += 1;
+        if self.ticks == 1 {
+            if self.opts.enqueue {
+                let paths = self.opts.paths.clone();
+                self.st.add_paths(&paths);
+            }
+            if let Some(dir) = self.opts.template.clone() {
+                self.export_skin_template(&dir);
+            }
+        }
+        if self.ticks.is_multiple_of(6) {
+            self.tick_inbox();
+        }
+        if let Some(v) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.update_rx = None;
+            self.st.message = Some(format!("SnazzAMP {v} is available - see the menu to download it"));
+            self.update = Some(v);
+            self.mark(MAIN);
+        }
+        self.tick_media();
+        if self.opts.record.is_some()
+            && !self.record_done
+            && self.st.live.is_some()
+            && self.started.elapsed().as_secs_f32() > 6.0
+        {
+            self.record_done = true;
+            self.toggle_record();
+        }
         if self.st.tick() {
             self.mark(PL);
             self.mark(MAIN);
+            self.mark(RD);
+        }
+        if self.radio.poll() || (self.ticks.is_multiple_of(16) && self.wins[RD].window.has_focus()) {
+            self.mark(RD);
+        }
+        if self.st.find.is_some() && self.ticks.is_multiple_of(8) {
+            self.mark(PL);
+        }
+        if self.opts.radio_play && self.st.play == Play::Stopped && !self.radio.results.is_empty() {
+            self.opts.radio_play = false;
+            self.radio.sel = Some(0);
+            self.play_selected_station();
         }
         let moving = self.st.bars.iter().any(|b| *b > 0.0) || self.st.peaks.iter().any(|b| *b > 0.0);
         if self.st.play != Play::Stopped || moving {
@@ -1259,6 +2157,36 @@ impl App {
         }
         if self.opts.selftest {
             self.selftest(el);
+        }
+        let t = self.started.elapsed().as_secs_f32();
+        if self.opts.reopen.is_some_and(|at| t > at) {
+            self.opts.reopen = None;
+            let before = self.st.engine.position();
+            self.st.recover_output();
+            self.test_log += &format!("{t:.1}s output reconnected at {before:.1}s\n");
+        } else if self.opts.reopen.is_none() && self.opts.snapshot.is_some() && t + 0.1 > self.opts.wait {
+            let pos = self.st.engine.position();
+            self.test_log += &format!(
+                "{t:.1}s position {pos:.1}s, playing {}\n",
+                self.st.play == Play::Playing
+            );
+        }
+        if self.opts.ends {
+            let id = self.st.current_id();
+            let pos = self.st.engine.position();
+            if self.st.play == Play::Playing && id != self.ends_at && pos > 0.3 {
+                self.ends_at = id;
+                let d = self.st.duration().unwrap_or(0.0);
+                self.test_log += &format!(
+                    "{:6.1}s track {:?} of {} len {d:.0}s\n",
+                    self.started.elapsed().as_secs_f32(),
+                    self.st.current.map(|c| c + 1),
+                    self.st.list.len()
+                );
+                if d > 8.0 {
+                    self.st.seek_to(d - 3.0);
+                }
+            }
         }
         if self.started.elapsed().as_secs_f32() > 1.0 {
             if let Some(t) = self.opts.seek.take() {
@@ -1312,8 +2240,8 @@ impl App {
         match self.test_step {
             0 if t > 1.0 => {
                 check(
-                    "start: stacked",
-                    e.y == m.bottom() && p.y == e.bottom() && e.x == m.x && p.x == m.x,
+                    "start: equalizer under the player, playlist beside both",
+                    e.y == m.bottom() && e.x == m.x && p.x == m.right() && p.y == m.y && p.bottom() == e.bottom(),
                 );
                 // drop the playlist a few pixels away from the player's right side
                 self.fake_press(PL, title);
@@ -1434,6 +2362,11 @@ impl App {
                 save_png(&w.canvas, &dir.join("about.png"))
             );
         }
+        self.redraw_info();
+        if let Some(w) = &self.info_win {
+            let ok = save_png(&w.canvas, &dir.join("info.png"));
+            log += &format!("info: saved {ok} rows {:?}\n", self.info_rows);
+        }
         self.redraw_full();
         if let Some(w) = &self.full {
             log += &format!(
@@ -1443,6 +2376,20 @@ impl App {
                 save_png(&w.canvas, &dir.join("full.png"))
             );
         }
+        if self.wins[RD].visible {
+            self.redraw(RD);
+            let ok = save_png(&self.wins[RD].canvas, &dir.join("radio.png"));
+            log += &format!(
+                "radio: saved {ok} status {:?} results {} first {:?}\nlive {:?} net {:?}\n",
+                self.radio.status,
+                self.radio.results.len(),
+                self.radio.results.first().map(|s| (&s.name, &s.codec, s.bitrate)),
+                self.st.live,
+                self.st.engine.net.as_ref().map(|n| n.state.lock().unwrap().clone()),
+            );
+        }
+        log += &format!("media controls: {}\n", self.smtc.is_some());
+        log += &format!("update: {:?}\n", self.update);
         log += &format!(
             "play {:?} current {:?} position {:.2} duration {:?} info {:?}\nlist {} message {:?}\nbars {:?}\n",
             self.st.play,
@@ -1465,13 +2412,22 @@ impl ApplicationHandler for App {
             return;
         }
         self.create_windows(el);
-        if !self.opts.paths.is_empty() {
+        self.smtc = smtc::Smtc::new(self.wins[MAIN].hwnd);
+        if !self.opts.paths.is_empty() && !self.opts.enqueue {
             let paths = self.opts.paths.clone();
             self.replace_and_play(&paths);
         } else if !self.cfg.playlist.is_empty() {
             let paths: Vec<PathBuf> = self.cfg.playlist.iter().map(PathBuf::from).collect();
             self.st.add_paths(&paths);
+            self.st.name_stations(&self.cfg.stations);
             self.st.current = self.cfg.current.filter(|c| *c < self.st.list.len());
+        }
+        if let Some(q) = self.opts.radio.clone() {
+            self.radio.query = q;
+            self.set_visible(RD, true);
+            self.radio_go();
+        } else if self.wins[RD].visible {
+            self.radio.search();
         }
         if self.opts.demo {
             self.st.eq.gains = [5.0, 4.0, 2.0, -2.0, -3.0, 1.0, 4.0, 6.0, 6.0, 6.0];
@@ -1480,8 +2436,17 @@ impl ApplicationHandler for App {
                 e.sel = true;
             }
         }
+        if self.opts.mini && !self.mini {
+            self.toggle_mini();
+        }
+        if self.opts.info {
+            self.open_info_selected(el);
+        }
+        if let Some(x) = self.opts.xfade {
+            self.st.crossfade = x;
+        }
         if let Some(v) = self.opts.vis {
-            self.st.vis_style = v.min(4);
+            self.st.vis_style = v.min(5);
         }
         if self.opts.about {
             self.open_about(el);
@@ -1498,6 +2463,9 @@ impl ApplicationHandler for App {
         }
         if self.full.as_ref().is_some_and(|w| w.window.id() == id) {
             return self.full_event(el, event);
+        }
+        if self.info_win.as_ref().is_some_and(|w| w.window.id() == id) {
+            return self.info_event(event);
         }
         let Some(i) = self.wins.iter().position(|w| w.window.id() == id) else {
             return;
@@ -1527,7 +2495,12 @@ impl ApplicationHandler for App {
                     Some(p) if p.win == i => self.on_drag(),
                     Some(_) => {}
                     None => {
-                        let grip = i == PL && self.hit_test(i, self.cursor[i].0, self.cursor[i].1) == Hit::Grip;
+                        let hit = self.hit_test(i, self.cursor[i].0, self.cursor[i].1);
+                        let grip = (i == PL || i == RD) && hit == Hit::Grip;
+                        if i == RD && hit == Hit::RdField {
+                            self.wins[i].window.set_cursor(CursorIcon::Text);
+                            return;
+                        }
                         self.wins[i].window.set_cursor(if grip {
                             CursorIcon::NsResize
                         } else {
@@ -1550,14 +2523,24 @@ impl ApplicationHandler for App {
                 if i == PL {
                     let max = self.st.list.len().saturating_sub(self.st.rows) as f32;
                     self.st.scroll = (self.st.scroll as f32 - lines * 3.0).clamp(0.0, max) as usize;
+                } else if i == RD {
+                    let max = self.radio.shown().len().saturating_sub(self.radio.rows) as f32;
+                    self.radio.scroll = (self.radio.scroll as f32 - lines * 3.0).clamp(0.0, max) as usize;
                 } else {
                     self.st.set_volume(self.st.volume + lines * 0.04);
                 }
                 self.mark_all();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.on_key(el, &event.logical_key);
+                if i == RD {
+                    self.radio_key(el, &event);
+                } else if self.st.find.is_some() {
+                    self.find_key(&event);
+                } else {
+                    self.on_key(el, &event.logical_key);
+                }
             }
+            WindowEvent::Focused(_) if i == RD => self.mark(RD),
             WindowEvent::DroppedFile(path) => {
                 let was_empty = self.st.list.is_empty();
                 if let Some(first) = self.st.add_paths(&[path]) {
@@ -1596,6 +2579,19 @@ fn parse_args() -> Opts {
         about: false,
         full: false,
         vis: None,
+        ends: false,
+        reopen: None,
+        radio: None,
+        radio_play: false,
+        xfade: None,
+        mini: false,
+        info: false,
+        record: None,
+        enqueue: false,
+        single: false,
+        skin: None,
+        template: None,
+        update_test: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -1609,6 +2605,19 @@ fn parse_args() -> Opts {
             "--seek" => o.seek = args.next().and_then(|v| v.parse().ok()),
             "--about" => o.about = true,
             "--full" => o.full = true,
+            "--ends" => o.ends = true,
+            "--radio" => o.radio = args.next(),
+            "--radio-play" => o.radio_play = true,
+            "--mini" => o.mini = true,
+            "--enqueue" => o.enqueue = true,
+            "--update-test" => o.update_test = args.next(),
+            "--single" => o.single = true,
+            "--skin" => o.skin = args.next().map(PathBuf::from),
+            "--template" => o.template = args.next().map(PathBuf::from),
+            "--record" => o.record = args.next().map(PathBuf::from),
+            "--info" => o.info = true,
+            "--xfade" => o.xfade = args.next().and_then(|v| v.parse().ok()),
+            "--reopen" => o.reopen = args.next().and_then(|v| v.parse().ok()),
             "--vis" => o.vis = args.next().and_then(|v| v.parse().ok()),
             _ => o.paths.push(PathBuf::from(a)),
         }
@@ -1616,8 +2625,88 @@ fn parse_args() -> Opts {
     o
 }
 
+const SKIN_README: &str = "SnazzAMP skin template
+======================
+
+This folder is a complete skin: a copy of the built-in one.  Change the
+pictures, keep the file names, then choose the folder's name in the menu
+under Skin.  Rename the folder to name your skin.  A picture you delete is
+taken from the built-in skin, so a skin may hold only a few files.
+
+The guide folder
+----------------
+guide/main.png, eq.png, pl.png and radio.png are maps of the four windows.
+Draw on top of them, or keep them beside your picture as a reference.
+  pink boxes  buttons and sliders.  They are clicked at exactly these places,
+              so the parts you draw must stay inside their boxes.
+  blue boxes  areas the program draws into (text, clock, visualizer, lists,
+              lamps).  Leave them empty: a plain dark background.
+Positions are fixed; a skin changes how things look, not where they are.
+
+Pictures
+--------
+Any resolution works: a picture is scaled to its size below, so keep the
+proportions.  PNG only.
+  main.png    998 x 421   player
+  eq.png      998 x 421   equalizer
+  pl.png      998 x 735   playlist
+  radio.png   998 x 734   radio
+  handle_seek.png 112 x 34, handle_vol.png 46 x 27 (also balance),
+  handle_eq.png 31 x 42, handle_scroll.png 22 x 70: slider handles, with a
+              transparent background.
+  icon.png    the logo shown in the About window.
+  rb_*.png    the buttons of the radio window and the RADIO button of the
+              player (off and on), with a transparent background.
+
+What the program does itself
+----------------------------
+- A pressed button is your picture pushed in a little; no second picture.
+- The lamps of EQ, PL, SHUFFLE, REPEAT, ON and AUTO are drawn lit in the
+  picture; the program darkens a lamp that is off.  Draw lamps green.
+- Playlist and radio can be made taller: the rows between the top part and
+  the bottom part of the picture are repeated.  Keep the left and right
+  frame beside the list plain, without ornaments.
+- Sliders: draw the grooves empty; handles are separate pictures.
+- Text colours are fixed (green on dark), so keep the display areas dark.
+";
+
+/// `--check OUT.txt FILES...`: decodes every file to its end and writes what happened.
+fn check_files(out: &str, paths: &[std::path::PathBuf]) {
+    let mut log = String::new();
+    for p in paths {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        log += &match audio::check(p) {
+            Ok((got, Some(want))) if (got - want).abs() > 3.0 => format!("SHORT {got:.0}s of {want:.0}s  {name}\n"),
+            Ok((got, _)) => format!("ok    {got:.0}s  {name}\n"),
+            Err(e) => format!("ERROR {e}  {name}\n"),
+        };
+    }
+    let _ = std::fs::write(out, log);
+}
+
 fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("--check") && raw.len() >= 2 {
+        let mut files = Vec::new();
+        for p in raw[2..].iter().map(std::path::PathBuf::from) {
+            if state::is_playlist_file(&p) {
+                files.extend(state::read_playlist(&p).into_iter().map(|i| i.path));
+            } else {
+                files.push(p);
+            }
+        }
+        return check_files(&raw[1], &files);
+    }
     let opts = parse_args();
+    let note_dir = match &opts.snapshot {
+        Some(d) => opts.single.then(|| d.clone()),
+        None => state::config_dir(),
+    };
+    let instance = match note_dir.map(|d| claim_instance(&d, &opts)) {
+        Some(Claim::Other) => return,
+        Some(Claim::Mine(i)) => Some(i),
+        _ => None,
+    };
     let mut cfg = if opts.snapshot.is_some() {
         Config::default()
     } else {
@@ -1630,14 +2719,15 @@ fn main() {
         cfg.scale = s;
     }
     if !(0.3..=2.0).contains(&cfg.scale) {
-        // first start: the biggest size that leaves room for all three windows
+        // first start: the biggest size that leaves room for the player and
+        // the equalizer with the playlist beside them
         let (cx, cy) = win::cursor_pos();
         let work = win::work_area(cx, cy);
-        let total = (skin::MAIN_H + skin::EQ_H + skin::PL_H) as f32;
+        let (w, h) = ((2 * skin::W) as f32, (skin::MAIN_H + skin::EQ_H) as f32);
         cfg.scale = *SCALES
             .iter()
             .rev()
-            .find(|s| total * **s <= work.h as f32 * 0.94)
+            .find(|s| h * **s <= work.h as f32 * 0.94 && w * **s <= work.w as f32 * 0.94)
             .unwrap_or(&SCALES[0]);
     }
     let fonts = match Fonts::load() {
@@ -1650,9 +2740,30 @@ fn main() {
             return;
         }
     };
-    let skin = Skin::new(cfg.scale);
+    let check_updates = cfg.check_updates;
+    // never in test runs, unless a test asks for it
+    let update_rx = match (&opts.update_test, opts.snapshot.is_some()) {
+        (Some(v), _) => Some(net::check_update(v.clone())),
+        (None, false) if check_updates => Some(net::check_update(env!("CARGO_PKG_VERSION").to_string())),
+        _ => None,
+    };
+    let (skin_name, skin_dir) = match &opts.skin {
+        Some(d) => ("test".to_string(), Some(d.clone())),
+        None => match skin::list().into_iter().find(|s| s.0 == cfg.skin) {
+            Some((name, dir)) => (name, Some(dir)),
+            None => (String::new(), None),
+        },
+    };
+    let skin = Skin::new(cfg.scale, skin_dir.as_deref());
     let (lo, hi) = pl_limits(&skin);
+    if cfg.pl_h == skin::PL_H {
+        // the default of older versions
+        cfg.pl_h = skin::MAIN_H + skin::EQ_H;
+    }
     let pl_h = skin.s(cfg.pl_h).clamp(lo, hi);
+    let (lo, hi) = rd_limits(&skin);
+    let rd_h = skin.s(cfg.radio_h).clamp(lo, hi);
+    let radio = net::Radio::new(cfg.radio_favs.clone());
     let st = State::new(&cfg);
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
@@ -1662,13 +2773,17 @@ fn main() {
         st,
         skin,
         fonts,
-        cursor: [(0, 0); 3],
+        cursor: [(0, 0); NW],
         press: None,
         mods: ModifiersState::empty(),
         last_click: None,
         next_tick: Instant::now(),
         started: Instant::now(),
         pl_h,
+        rd_h,
+        radio,
+        radio_click: None,
+        ticks: 0,
         last_sec: u64::MAX,
         snapshot_done: false,
         fake_cursor: None,
@@ -1682,7 +2797,25 @@ fn main() {
         full_opened: Instant::now(),
         last_vis_click: None,
         list_drag: None,
+        ends_at: None,
+        mini: false,
+        last_title_click: None,
+        info_win: None,
+        info_rows: Vec::new(),
+        info_cover: None,
+        info_cursor: (0, 0),
+        full_cover: None,
+        smtc: None,
+        record_done: false,
+        instance,
+        last_open: None,
+        skin_name,
+        skin_dir,
+        check_updates,
+        update_rx,
+        update: None,
     };
+    app.mini = app.cfg.mini;
     let _ = event_loop.run_app(&mut app);
 }
 

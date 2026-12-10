@@ -1,11 +1,13 @@
-//! Paints the three windows.
+//! Paints the windows.
 use crate::gfx::{rgb, Canvas, Fonts, Image, Rect};
+use crate::net::{self, Radio};
 use crate::skin::*;
 use crate::state::{fmt_time, Hit, Play, State};
 
 pub const MAIN: usize = 0;
 pub const EQ: usize = 1;
 pub const PL: usize = 2;
+pub const RD: usize = 3;
 
 const GREEN: u32 = rgb(0, 228, 0);
 const LABEL: u32 = rgb(196, 198, 226);
@@ -60,10 +62,181 @@ pub fn pl_limits(skin: &Skin) -> (i32, i32) {
     (fixed + skin.s(P_ROW) * 2 + skin.s(8), fixed + skin.s(P_ROW) * 60)
 }
 
+/// The radio window's list, like `pl_geo`.
+pub fn rd_geo(skin: &Skin, h: i32) -> PlGeo {
+    let off = h - skin.radio.h;
+    let list = Rect::ltrb(
+        skin.s(R_LIST_X0),
+        skin.s(R_LIST_TOP),
+        skin.s(R_LIST_X1),
+        skin.s(R_LIST_BOTTOM) + off,
+    );
+    let row_h = skin.s(R_ROW).max(8);
+    let pad = skin.s(5);
+    let rows = ((list.h - pad) / row_h).max(1) as usize;
+    let track = Rect::ltrb(skin.s(960), list.y + skin.s(6), skin.s(982), list.bottom() - skin.s(6));
+    PlGeo {
+        list,
+        row_h,
+        rows,
+        pad,
+        track,
+        off,
+    }
+}
+
+pub fn rd_limits(skin: &Skin) -> (i32, i32) {
+    let fixed = skin.radio.h - (skin.s(R_LIST_BOTTOM) - skin.s(R_LIST_TOP));
+    (fixed + skin.s(R_ROW) * 2 + skin.s(8), fixed + skin.s(R_ROW) * 60)
+}
+
+/// The player window in mini mode is only as high as its title bar.
+pub fn is_mini(skin: &Skin, h: i32) -> bool {
+    h < skin.s(200)
+}
+
+/// What the title display says.
+fn title_text(st: &State) -> String {
+    let rec = st.engine.net.as_ref().is_some_and(|n| n.recording());
+    if rec && st.message.is_none() {
+        return format!("[REC] {}", title_plain(st));
+    }
+    title_plain(st)
+}
+
+fn title_plain(st: &State) -> String {
+    if let Some(m) = &st.message {
+        m.clone()
+    } else if let Some(e) = &st.station {
+        match &st.live {
+            Some(live) if st.play != Play::Stopped => format!("{} - {}", e.title, live),
+            _ => e.title.clone(),
+        }
+    } else {
+        match st.current.and_then(|i| st.list.get(i).map(|e| (i, e))) {
+            Some((i, e)) => match (e.dur, &st.live) {
+                (_, Some(live)) if st.play != Play::Stopped => format!("{}. {} - {}", i + 1, e.title, live),
+                (Some(d), _) => format!("{}. {} ({})", i + 1, e.title, fmt_time(d)),
+                _ => format!("{}. {}", i + 1, e.title),
+            },
+            None => "SnazzAMP".to_string(),
+        }
+    }
+}
+
+/// Text that slides when it does not fit.
+fn marquee(c: &mut Canvas, fonts: &mut Fonts, text: &str, px: f32, x0: f32, room: f32, cy: i32, shift: f32) {
+    let width = fonts.width(false, text, px);
+    if width <= room {
+        text_mid(fonts, c, false, text, px, x0, cy, GREEN);
+    } else {
+        let long = format!("{text}   ***   ");
+        let lw = fonts.width(false, &long, px);
+        let end = text_mid(fonts, c, false, &long, px, x0 - shift % lw, cy, GREEN);
+        text_mid(fonts, c, false, &long, px, end, cy, GREEN);
+    }
+}
+
+fn draw_mini(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, pressed: Option<Hit>) {
+    let sc = skin.scale;
+    let s = |v: i32| skin.s(v);
+    let img = &skin.main;
+    // the title bar, closed with the bottom edge of the window
+    let top = s(50).min(c.h);
+    c.blit_part(img, Rect::new(0, 0, img.w, top), 0, 0);
+    let bh = c.h - top;
+    c.blit_part(img, Rect::new(0, img.h - bh, img.w, bh), 0, top);
+    let plain = Rect::new(s(390), 0, 1, top);
+    for x in s(58)..s(888) {
+        c.blit_part(img, plain, x, 0);
+    }
+    let b = s(2).max(1);
+    for r in [skin.r(MINI_CLOCK), skin.r(MINI_TITLE)] {
+        c.fill(
+            Rect::new(r.x - b, r.y - b, r.w + 2 * b, r.h + 2 * b),
+            rgb(126, 128, 178),
+        );
+        c.fill(Rect::new(r.x - b, r.y - b, r.w + b, r.h + b), rgb(10, 10, 18));
+        c.fill(r, rgb(0, 0, 0));
+    }
+    c.blit_part(&skin.pl, skin.r(MINI_SRC), s(MINI_AT.0), s(MINI_AT.1));
+
+    let clock = skin.r(MINI_CLOCK);
+    if st.play != Play::Stopped {
+        let pos = st.engine.position();
+        let shown = match (st.show_remaining, st.duration()) {
+            (true, Some(d)) => (d - pos).max(0.0),
+            _ => pos,
+        } as u64;
+        let sign = if st.show_remaining && st.duration().is_some() {
+            "-"
+        } else {
+            ""
+        };
+        let t = format!("{sign}{:02}:{:02}", (shown / 60).min(999), shown % 60);
+        let px = 27.0 * sc;
+        let w = fonts.width(true, &t, px);
+        c.set_clip(clock);
+        text_mid(
+            fonts,
+            c,
+            true,
+            &t,
+            px,
+            clock.right() as f32 - w - s(6) as f32,
+            clock.cy(),
+            GREEN,
+        );
+    }
+    let tb = skin.r(MINI_TITLE);
+    c.set_clip(tb);
+    let x0 = (tb.x + s(8)) as f32;
+    marquee(
+        c,
+        fonts,
+        &title_text(st),
+        26.0 * sc,
+        x0,
+        (tb.w - s(16)) as f32,
+        tb.cy(),
+        st.marquee,
+    );
+    c.reset_clip();
+    draw_pressed(c, MAIN, skin, pressed);
+}
+
+/// "Find" mode: the list entry shown in window row `row` (row 0 is the text line).
+pub fn find_row(matches: &[usize], sel: usize, rows: usize, row: usize) -> Option<usize> {
+    let shown = rows.saturating_sub(1).max(1);
+    let off = (sel + 1).saturating_sub(shown);
+    matches.get(off + row.checked_sub(1)?).copied()
+}
+
+/// Half a second on, half a second off: the text cursor.
+fn blink_on() -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_millis() < 500)
+}
+
 /// Clickable parts of a window, in screen pixels.  First match wins.
 pub fn controls(win: usize, skin: &Skin, h: i32) -> Vec<(Hit, Rect)> {
     let r = |x: Rect| skin.r(x);
     match win {
+        MAIN if is_mini(skin, h) => {
+            let mut v = vec![
+                (Hit::Menu, r(M_MENU)),
+                (Hit::Min, r(M_MIN)),
+                (Hit::Shade, r(M_SHADE)),
+                (Hit::Close, r(M_CLOSE)),
+                (Hit::TimeDisp, r(MINI_CLOCK)),
+            ];
+            let mini = [Hit::Prev, Hit::Play, Hit::Pause, Hit::Stop, Hit::Next, Hit::Eject];
+            for (hit, rc) in mini.iter().zip(P_MINI) {
+                v.push((*hit, r(rc.offset(MINI_AT.0 - MINI_SRC.x, MINI_AT.1 - MINI_SRC.y))));
+            }
+            v
+        }
         MAIN => vec![
             (Hit::Menu, r(M_MENU)),
             (Hit::Min, r(M_MIN)),
@@ -71,6 +244,7 @@ pub fn controls(win: usize, skin: &Skin, h: i32) -> Vec<(Hit, Rect)> {
             (Hit::Close, r(M_CLOSE)),
             (Hit::TimeDisp, r(M_TIME)),
             (Hit::Vis, r(M_SPEC)),
+            (Hit::RadioBtn, r(M_RADIO)),
             (Hit::EqBtn, r(M_EQBTN)),
             (Hit::PlBtn, r(M_PLBTN)),
             (
@@ -127,6 +301,28 @@ pub fn controls(win: usize, skin: &Skin, h: i32) -> Vec<(Hit, Rect)> {
             }
             v
         }
+        RD => {
+            let g = rd_geo(skin, h);
+            let b = |x: Rect| skin.r(x).offset(0, g.off);
+            vec![
+                (Hit::Menu, r(R_MENU)),
+                (Hit::Close, r(R_CLOSE)),
+                (Hit::RdField, r(R_FIELD)),
+                (Hit::RdSearch, r(R_SEARCH)),
+                (Hit::RdCountry, r(R_COUNTRY)),
+                (Hit::RdGenre, r(R_GENRE)),
+                (Hit::RdFav, r(R_FAV)),
+                (Hit::Grip, b(R_GRIP)),
+                (
+                    Hit::RdScroll,
+                    Rect::ltrb(g.list.right(), g.list.y, skin.s(990), g.list.bottom()),
+                ),
+                (Hit::RdList, g.list),
+                (Hit::RdPlay, b(R_PLAY)),
+                (Hit::RdAdd, b(R_ADD)),
+                (Hit::RdAddAll, b(R_ADDALL)),
+            ]
+        }
         _ => {
             let g = pl_geo(skin, h);
             let b = |x: Rect| skin.r(x).offset(0, g.off);
@@ -168,6 +364,9 @@ fn is_push_button(hit: Hit) -> bool {
             | Hit::Grip
             | Hit::List
             | Hit::Scroll
+            | Hit::RdField
+            | Hit::RdList
+            | Hit::RdScroll
             | Hit::Logo
     )
 }
@@ -254,8 +453,11 @@ fn lerp_color(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> u32 {
     rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
-pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis: [bool; 3], pressed: Option<Hit>) {
+pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis: [bool; 4], pressed: Option<Hit>) {
     c.reset_clip();
+    if is_mini(skin, c.h) {
+        return draw_mini(c, st, skin, fonts, pressed);
+    }
     c.blit(&skin.main, 0, 0);
     let sc = skin.scale;
     let s = |v: i32| skin.s(v);
@@ -272,6 +474,8 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
     if !vis[PL] {
         led_off(c, skin.r(M_PLLED));
     }
+    let rb = skin.r(M_RADIO);
+    c.sprite(if vis[RD] { &skin.radio_on } else { &skin.radio_off }, rb.x, rb.y);
     let loaded = st.play != Play::Stopped && st.info.is_some();
     let channels = if loaded {
         st.info.as_ref().map(|i| i.channels)
@@ -341,6 +545,7 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
         &st.bars,
         &st.peaks,
         &st.wave,
+        &st.fire,
         s(3).max(1),
     );
     c.reset_clip();
@@ -349,25 +554,17 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
     let tb = skin.r(M_TITLE);
     c.set_clip(tb);
     let px = 33.0 * sc;
-    let text = match (&st.message, st.current.and_then(|i| st.list.get(i).map(|e| (i, e)))) {
-        (Some(m), _) => m.clone(),
-        (None, Some((i, e))) => match e.dur {
-            Some(d) => format!("{}. {} ({})", i + 1, e.title, fmt_time(d)),
-            None => format!("{}. {}", i + 1, e.title),
-        },
-        (None, None) => "SnazzAMP".to_string(),
-    };
     let x0 = (tb.x + s(8)) as f32;
-    let width = fonts.width(false, &text, px);
-    if width <= (tb.w - s(16)) as f32 {
-        text_mid(fonts, c, false, &text, px, x0, tb.cy(), GREEN);
-    } else {
-        let long = format!("{text}   ***   ");
-        let lw = fonts.width(false, &long, px);
-        let shift = st.marquee % lw;
-        let end = text_mid(fonts, c, false, &long, px, x0 - shift, tb.cy(), GREEN);
-        text_mid(fonts, c, false, &long, px, end, tb.cy(), GREEN);
-    }
+    marquee(
+        c,
+        fonts,
+        &title_text(st),
+        px,
+        x0,
+        (tb.w - s(16)) as f32,
+        tb.cy(),
+        st.marquee,
+    );
     c.reset_clip();
 
     // ---- bitrate, sample rate
@@ -511,23 +708,62 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
     c.set_clip(g.list);
     let px = 39.0 * sc;
     let text_right = g.track.x - s(10);
-    for row in 0..=g.rows {
-        let i = st.scroll + row;
+    // "find" takes the first row and shows only the matches
+    let matches = st.find.as_ref().map(|_| st.find_matches());
+    let head = matches.is_some() as usize;
+    if let Some(text) = &st.find {
+        let y = g.list.y + g.pad;
+        c.fill(
+            Rect::new(g.list.x, y, text_right + s(4) - g.list.x, g.row_h),
+            rgb(44, 46, 74),
+        );
+        let caret = if blink_on() { "|" } else { "" };
+        let line = format!("Find: {text}{caret}");
+        text_mid(
+            fonts,
+            c,
+            true,
+            &line,
+            px,
+            (g.list.x + s(8)) as f32,
+            y + g.row_h / 2,
+            rgb(255, 255, 255),
+        );
+    }
+    for row in head..=g.rows {
+        let i = match &matches {
+            Some(m) => match find_row(m, st.find_sel, g.rows, row) {
+                Some(i) => i,
+                None => break,
+            },
+            None => st.scroll + row,
+        };
         let Some(e) = st.list.get(i) else { break };
         let y = g.list.y + g.pad + row as i32 * g.row_h;
         if y + g.row_h > g.list.bottom() {
             break;
         }
         let line = Rect::new(g.list.x, y, text_right + s(4) - g.list.x, g.row_h);
-        if e.sel {
+        let marked = match &matches {
+            Some(m) => m.get(st.find_sel) == Some(&i),
+            None => e.sel,
+        };
+        if marked {
             c.fill(line, rgb(18, 34, 150));
         }
-        let color = if st.current == Some(i) {
+        let color = if st.current == Some(i) && st.station.is_none() {
             rgb(255, 255, 255)
         } else {
             GREEN
         };
-        let dur = e.dur.map(fmt_time).unwrap_or_default();
+        let mut dur = if net::is_url(&e.path) {
+            "RADIO".to_string()
+        } else {
+            e.dur.map(fmt_time).unwrap_or_default()
+        };
+        if let Some(q) = st.queue_pos(e.id) {
+            dur = format!("[{}]  {dur}", q + 1);
+        }
         let dw = fonts.width(false, &dur, px);
         let dx = text_right as f32 - dw;
         c.set_clip(Rect::ltrb(g.list.x, y, dx as i32 - s(14), y + g.row_h).intersect(&g.list));
@@ -596,9 +832,240 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
     draw_pressed(c, PL, skin, pressed);
 }
 
+// ------------------------------------------------------------------ radio
+
+pub fn draw_radio(
+    c: &mut Canvas,
+    rd: &Radio,
+    st: &State,
+    skin: &Skin,
+    fonts: &mut Fonts,
+    pressed: Option<Hit>,
+    caret: bool,
+) {
+    c.reset_clip();
+    let sc = skin.scale;
+    let s = |v: i32| skin.s(v);
+    let img = &skin.radio;
+    let (top, b0) = (s(R_SLICE_TOP), s(R_SLICE_BOTTOM));
+    let bh = img.h - b0;
+    c.blit_part(img, Rect::new(0, 0, img.w, top), 0, 0);
+    let mid = Rect::new(0, s(R_SLICE_MID), img.w, 1);
+    for y in top..(c.h - bh).max(top) {
+        c.blit_part(img, mid, 0, y);
+    }
+    c.blit_part(img, Rect::new(0, b0, img.w, bh), 0, c.h - bh);
+
+    // title bar: the gold lines make room for the two buttons
+    let plain = Rect::new(s(356), 0, 1, s(41));
+    for x in (s(9)..s(58)).chain(s(940)..c.w - s(9)) {
+        c.blit_part(img, plain, x, 0);
+    }
+    let g = rd_geo(skin, c.h);
+    let low = |r: Rect| skin.r(r).offset(0, g.off);
+    for (sp, r) in [(&skin.tb_menu, skin.r(R_MENU)), (&skin.tb_close, skin.r(R_CLOSE))] {
+        c.sprite(sp, r.x, r.y);
+    }
+    let places = [
+        skin.r(R_SEARCH),
+        skin.r(R_COUNTRY),
+        skin.r(R_GENRE),
+        skin.r(R_FAV),
+        low(R_PLAY),
+        low(R_ADD),
+        low(R_ADDALL),
+    ];
+    for (k, (sp, r)) in skin.rb.iter().zip(places).enumerate() {
+        let sp = if k == 3 && rd.fav_view { &skin.rb_fav_on } else { sp };
+        c.sprite(sp, r.x, r.y);
+    }
+
+    // search field
+    let field = skin.r(R_FIELD);
+    c.set_clip(field);
+    let px = 29.0 * sc;
+    let x0 = (field.x + s(10)) as f32;
+    if rd.query.is_empty() && !caret {
+        let hint = "Station name, or a stream address (http...)";
+        text_mid(fonts, c, false, hint, px, x0, field.cy(), rgb(0, 110, 0));
+    }
+    let width = fonts.width(false, &rd.query, px);
+    let room = (field.w - s(26)) as f32;
+    let end = text_mid(
+        fonts,
+        c,
+        false,
+        &rd.query,
+        px,
+        x0 - (width - room).max(0.0),
+        field.cy(),
+        GREEN,
+    );
+    if caret {
+        c.fill(
+            Rect::new(end as i32 + s(2), field.y + s(7), s(3).max(1), field.h - s(14)),
+            GREEN,
+        );
+    }
+    c.reset_clip();
+
+    // the filters in words
+    let fy = skin.r(R_COUNTRY).cy();
+    let words = format!(
+        "{}   -   {}",
+        net::COUNTRIES[rd.country.min(net::COUNTRIES.len() - 1)].0,
+        if rd.genre == 0 {
+            "Any genre"
+        } else {
+            net::GENRES[rd.genre.min(net::GENRES.len() - 1)]
+        }
+    );
+    c.set_clip(Rect::ltrb(s(400), s(122), s(984), s(180)));
+    text_mid(fonts, c, true, &words, 26.0 * sc, s(408) as f32, fy, LABEL);
+
+    // stations
+    c.set_clip(g.list);
+    let shown = rd.shown();
+    let px = 31.0 * sc;
+    let small = 25.0 * sc;
+    let playing = st.now().map(|e| e.path.to_string_lossy().to_string());
+    for row in 0..=g.rows {
+        let i = rd.scroll + row;
+        let Some(stn) = shown.get(i) else { break };
+        let y = g.list.y + g.pad + row as i32 * g.row_h;
+        if y + g.row_h > g.list.bottom() {
+            break;
+        }
+        if rd.sel == Some(i) {
+            c.fill(Rect::new(g.list.x, y, g.list.w, g.row_h), rgb(18, 34, 150));
+        }
+        let on_air = playing.as_deref() == Some(stn.url.as_str()) && st.play != Play::Stopped;
+        let color = if on_air { rgb(255, 255, 255) } else { GREEN };
+        let mut note = stn.country.clone();
+        if !stn.codec.is_empty() {
+            note += &format!("  {}", stn.codec);
+        }
+        if stn.bitrate > 0 {
+            note += &format!(" {}", stn.bitrate);
+        }
+        let nw = fonts.width(false, &note, small);
+        let nx = (g.list.right() - s(12)) as f32 - nw;
+        c.set_clip(Rect::ltrb(g.list.x, y, nx as i32 - s(16), y + g.row_h).intersect(&g.list));
+        let name = if rd.is_fav(stn) && !rd.fav_view {
+            format!("* {}", stn.name)
+        } else {
+            stn.name.clone()
+        };
+        text_mid(
+            fonts,
+            c,
+            false,
+            &name,
+            px,
+            (g.list.x + s(10)) as f32,
+            y + g.row_h / 2,
+            color,
+        );
+        c.set_clip(g.list);
+        text_mid(fonts, c, false, &note, small, nx, y + g.row_h / 2, rgb(0, 150, 0));
+    }
+    c.reset_clip();
+    let max = shown.len().saturating_sub(g.rows);
+    let t = if max == 0 {
+        0.0
+    } else {
+        rd.scroll.min(max) as f32 / max as f32
+    };
+    let hy = slider_pos(g.track.y, g.track.bottom(), skin.scroll.h / 2, t);
+    c.sprite(&skin.scroll, g.track.cx() - skin.scroll.w / 2, hy - skin.scroll.h / 2);
+
+    // status
+    let status = low(R_STATUS);
+    c.set_clip(status);
+    text_mid(
+        fonts,
+        c,
+        true,
+        &rd.status,
+        24.0 * sc,
+        (status.x + s(10)) as f32,
+        status.cy(),
+        GREEN,
+    );
+    c.reset_clip();
+    draw_pressed(c, RD, skin, pressed);
+}
+
 // ------------------------------------------------------------- visualizer
 
-pub const VIS_STYLES: [&str; 5] = ["Spectrum bars", "Fine spectrum", "Oscilloscope", "Mirror bars", "Off"];
+pub const VIS_STYLES: [&str; 6] = [
+    "Spectrum bars",
+    "Fine spectrum",
+    "Oscilloscope",
+    "Mirror bars",
+    "Off",
+    "Fire",
+];
+/// The order in which a click goes through the styles ("Off" keeps its old number).
+pub const VIS_ORDER: [u8; 6] = [0, 1, 2, 3, 5, 4];
+
+/// The style `step` places after `style`; without `off` the "Off" style is left out.
+pub fn vis_step(style: u8, step: i32, off: bool) -> u8 {
+    let order: Vec<u8> = VIS_ORDER.iter().copied().filter(|s| off || *s != 4).collect();
+    let at = order.iter().position(|s| *s == style).unwrap_or(0) as i32;
+    order[(at + step).rem_euclid(order.len() as i32) as usize]
+}
+
+/// From black through red and orange to nearly white.
+fn fire_color(v: u8) -> u32 {
+    const STOPS: [(f32, (f32, f32, f32)); 6] = [
+        (0.0, (0.0, 0.0, 0.0)),
+        (0.18, (70.0, 0.0, 0.0)),
+        (0.42, (226.0, 36.0, 0.0)),
+        (0.68, (255.0, 150.0, 0.0)),
+        (0.88, (255.0, 232.0, 96.0)),
+        (1.0, (255.0, 255.0, 236.0)),
+    ];
+    let t = v as f32 / 255.0;
+    for k in 1..STOPS.len() {
+        if t <= STOPS[k].0 {
+            let (a, b) = (STOPS[k - 1], STOPS[k]);
+            return lerp_color(a.1, b.1, (t - a.0) / (b.0 - a.0));
+        }
+    }
+    rgb(255, 255, 236)
+}
+
+/// The fire: the small grid of heat, enlarged smoothly into `area`.
+fn draw_fire(c: &mut Canvas, area: Rect, fire: &[u8]) {
+    use crate::state::{FH, FW};
+    if fire.len() < FW * FH {
+        return;
+    }
+    let lut: Vec<u32> = (0..=255u8).map(fire_color).collect();
+    let (x0, x1) = (area.x.max(0), area.right().min(c.w));
+    let (y0, y1) = (area.y.max(0), area.bottom().min(c.h));
+    // 8 bits after the point
+    let step_x = ((FW - 1) << 8) as i32 / area.w.max(1);
+    let step_y = ((FH - 1) << 8) as i32 / area.h.max(1);
+    for py in y0..y1 {
+        let fy = (py - area.y) * step_y;
+        let (gy, wy) = ((fy >> 8) as usize, (fy & 255) as u32);
+        let (r0, r1) = (gy.min(FH - 1) * FW, (gy + 1).min(FH - 1) * FW);
+        let row = (py * c.w) as usize;
+        for px in x0..x1 {
+            let fx = (px - area.x) * step_x;
+            let (gx, wx) = ((fx >> 8) as usize, (fx & 255) as u32);
+            let (a, b) = (gx.min(FW - 1), (gx + 1).min(FW - 1));
+            let top = fire[r0 + a] as u32 * (256 - wx) + fire[r0 + b] as u32 * wx;
+            let bot = fire[r1 + a] as u32 * (256 - wx) + fire[r1 + b] as u32 * wx;
+            let v = (top * (256 - wy) + bot * wy) >> 16;
+            if v > 4 {
+                c.px[row + px as usize] = lut[v.min(255) as usize];
+            }
+        }
+    }
+}
 
 /// Green at the bottom, yellow in the middle, red at the top.
 fn vis_color(t: f32) -> u32 {
@@ -611,7 +1078,11 @@ fn vis_color(t: f32) -> u32 {
 
 /// Draws one visualizer style into `area`.  `u` is the line thickness, so the
 /// same code serves the small display and the full screen.
-pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f32], wave: &[f32], u: i32) {
+#[allow(clippy::too_many_arguments)]
+pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f32], wave: &[f32], fire: &[u8], u: i32) {
+    if style == 5 {
+        return draw_fire(c, area, fire);
+    }
     let n = bars.len().min(peaks.len());
     if n == 0 || area.w <= 0 || area.h <= 0 {
         return;
@@ -694,21 +1165,22 @@ pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f3
 }
 
 /// The full-screen visualizer.
-pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool) {
+pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool, cover: Option<&Image>) {
     c.reset_clip();
     let (w, h) = (c.w, c.h);
     c.fill(Rect::new(0, 0, w, h), rgb(4, 5, 10));
     let area = Rect::ltrb(w / 16, h / 9, w - w / 16, h - h / 4);
     let u = (h / 300).max(2);
     c.set_clip(area);
-    draw_vis(c, area, st.vis_style, &st.fbars, &st.fpeaks, &st.wave, u);
+    draw_vis(c, area, st.vis_style, &st.fbars, &st.fpeaks, &st.wave, &st.fire, u);
     c.reset_clip();
 
     let px = (h as f32 / 24.0).max(14.0);
     let base = h - h / 8;
-    let title = match st.current.and_then(|i| st.list.get(i)) {
-        Some(e) => e.title.clone(),
-        None => "SnazzAMP".to_string(),
+    let title = match (st.now(), &st.live) {
+        (Some(e), Some(live)) => format!("{} - {}", e.title, live),
+        (Some(e), None) => e.title.clone(),
+        (None, _) => "SnazzAMP".to_string(),
     };
     let pos = st.engine.position();
     let clock = match (st.play, st.duration()) {
@@ -717,8 +1189,14 @@ pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool) {
         _ => fmt_time(pos),
     };
     let cw = fonts.width(true, &clock, px * 0.8);
-    c.set_clip(Rect::ltrb(area.x, 0, area.right() - cw as i32 - (px as i32), h));
-    fonts.draw(c, true, &title, px, area.x as f32, base, rgb(232, 234, 246));
+    // the album cover stands left of the title
+    let mut tx = area.x;
+    if let Some(img) = cover {
+        c.blit(img, area.x, base + (px * 0.3) as i32 - img.h);
+        tx += img.w + (px * 0.6) as i32;
+    }
+    c.set_clip(Rect::ltrb(tx, 0, area.right() - cw as i32 - (px as i32), h));
+    fonts.draw(c, true, &title, px, tx as f32, base, rgb(232, 234, 246));
     c.reset_clip();
     fonts.draw(c, true, &clock, px * 0.8, area.right() as f32 - cw, base, GREEN);
     // progress line
@@ -739,6 +1217,152 @@ pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool) {
         let tw = fonts.width(false, &text, hp);
         fonts.draw(c, false, &text, hp, (w as f32 - tw) / 2.0, h / 16, LABEL);
     }
+}
+
+// ------------------------------------------------------------ skin guide
+
+/// The "map" of a window for people who draw a skin: the built-in picture
+/// with every button and every area the program draws into marked and named.
+pub fn draw_guide(c: &mut Canvas, win: usize, skin: &Skin, fonts: &mut Fonts) {
+    c.reset_clip();
+    let img = [&skin.main, &skin.eq, &skin.pl, &skin.radio][win];
+    c.blit(img, 0, 0);
+    let mut boxes: Vec<(String, Rect, u32)> = Vec::new();
+    // areas the program fills: keep them empty in the picture
+    let areas: Vec<(&str, Rect)> = match win {
+        MAIN => vec![
+            ("clock", M_TIME),
+            ("visualizer", M_SPEC),
+            ("title text", M_TITLE),
+            ("kbps", M_KBPS),
+            ("kHz", M_KHZ),
+            ("mono", M_MONO),
+            ("stereo", M_STEREO),
+            ("lamp", M_EQLED),
+            ("lamp", M_PLLED),
+            ("lamp", M_SHUFLED),
+            ("lamp", M_REPLED),
+        ],
+        EQ => vec![("curve", E_GRAPH), ("lamp", E_ONLED), ("lamp", E_AUTOLED)],
+        PL => vec![
+            ("list", pl_geo(skin, c.h).list),
+            ("info text", P_INFO),
+            ("time", P_TIME),
+        ],
+        _ => vec![
+            ("list", Rect::ltrb(R_LIST_X0, R_LIST_TOP, R_LIST_X1, R_LIST_BOTTOM)),
+            ("typed text", R_FIELD),
+            ("status text", R_STATUS),
+        ],
+    };
+    for (name, r) in areas {
+        boxes.push((name.to_string(), r, rgb(0, 230, 255)));
+    }
+    for (hit, r) in controls(win, skin, c.h) {
+        if hit != Hit::Drag {
+            boxes.push((format!("{hit:?}"), r, rgb(255, 60, 220)));
+        }
+    }
+    for (name, r, color) in boxes {
+        let t = 2;
+        c.fill(Rect::new(r.x, r.y, r.w, t), color);
+        c.fill(Rect::new(r.x, r.bottom() - t, r.w, t), color);
+        c.fill(Rect::new(r.x, r.y, t, r.h), color);
+        c.fill(Rect::new(r.right() - t, r.y, t, r.h), color);
+        if name == "lamp" {
+            continue;
+        }
+        let px = 13.0;
+        let w = fonts.width(true, &name, px) as i32;
+        c.fill(Rect::new(r.x, r.y, w + 6, 15), rgb(0, 0, 0));
+        text_mid(fonts, c, true, &name, px, (r.x + 3) as f32, r.y + 7, color);
+    }
+}
+
+// ------------------------------------------------------------- track info
+
+pub const INFO_SIZE: (i32, i32) = (980, 470);
+pub const INFO_CLOSE: Rect = Rect::ltrb(922, 8, 972, 50);
+
+pub fn draw_info(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, rows: &[(String, String)], cover: Option<&Image>) {
+    c.reset_clip();
+    let sc = skin.scale;
+    let s = |v: i32| skin.s(v);
+    let (w, h) = (c.w, c.h);
+    let lut: Vec<u32> = (0..h)
+        .map(|y| lerp_color((56.0, 58.0, 92.0), (30.0, 31.0, 50.0), y as f32 / h as f32))
+        .collect();
+    c.strip(0, w, 0, h, &lut, 0);
+    let (edge, line) = (rgb(8, 8, 14), rgb(150, 152, 204));
+    let b = s(3).max(1);
+    let t = s(2).max(1);
+    for (r, col) in [
+        (Rect::new(0, 0, w, b), edge),
+        (Rect::new(0, h - b, w, b), edge),
+        (Rect::new(0, 0, b, h), edge),
+        (Rect::new(w - b, 0, b, h), edge),
+        (Rect::new(s(14), s(56), w - s(28), t), line),
+        (Rect::new(s(14), h - s(16), w - s(28), t), line),
+        (Rect::new(s(14), s(56), t, h - s(72)), line),
+        (Rect::new(w - s(16), s(56), t, h - s(72)), line),
+    ] {
+        c.fill(r, col);
+    }
+    let caption = "TRACK INFO";
+    let cp = 34.0 * sc;
+    let cw = fonts.width(true, caption, cp);
+    let cx = (w as f32 - cw) / 2.0;
+    text_mid(fonts, c, true, caption, cp, cx, s(29), rgb(255, 255, 255));
+    let close = skin.r(INFO_CLOSE);
+    for (y, col) in [(22, rgb(250, 226, 150)), (32, rgb(222, 176, 84))] {
+        c.fill(Rect::ltrb(s(24), s(y), cx as i32 - s(18), s(y + 6)), col);
+        c.fill(
+            Rect::ltrb((cx + cw) as i32 + s(18), s(y), close.x - s(8), s(y + 6)),
+            col,
+        );
+    }
+    let xp = 40.0 * sc;
+    let xw = fonts.width(true, "x", xp);
+    text_mid(
+        fonts,
+        c,
+        true,
+        "x",
+        xp,
+        close.cx() as f32 - xw / 2.0,
+        close.cy() - s(4),
+        rgb(255, 160, 30),
+    );
+
+    // cover picture, or an empty frame
+    let frame = skin.r(Rect::ltrb(40, 84, 380, 424));
+    c.fill(frame, rgb(0, 0, 0));
+    match cover {
+        Some(img) => c.blit(img, frame.x + (frame.w - img.w) / 2, frame.y + (frame.h - img.h) / 2),
+        None => {
+            let note = "no cover picture";
+            let nw = fonts.width(false, note, 24.0 * sc);
+            text_mid(
+                fonts,
+                c,
+                false,
+                note,
+                24.0 * sc,
+                frame.cx() as f32 - nw / 2.0,
+                frame.cy(),
+                rgb(90, 92, 130),
+            );
+        }
+    }
+    let (lx, vx) = (s(410), s(566));
+    let px = 25.0 * sc;
+    c.set_clip(Rect::ltrb(lx, s(70), w - s(30), h - s(24)));
+    for (k, (label, value)) in rows.iter().enumerate() {
+        let cy = s(98) + k as i32 * s(30);
+        text_mid(fonts, c, true, label, px, lx as f32, cy, LABEL);
+        text_mid(fonts, c, false, value, px, vx as f32, cy, rgb(255, 255, 255));
+    }
+    c.reset_clip();
 }
 
 // ------------------------------------------------------------------ about

@@ -6,9 +6,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{self, Engine, EqParams, TrackInfo};
+use crate::net::{self, Station};
 
 /// Number of spectrum bars.
 pub const NB: usize = 19;
+/// The fire visualizer is worked out on a small grid of heat and drawn enlarged.
+pub const FW: usize = 220;
+pub const FH: usize = 72;
 /// Number of bars of the full-screen visualizer.
 pub const FB: usize = 64;
 
@@ -54,6 +58,17 @@ pub enum Hit {
     Grip,
     List,
     Scroll,
+    RadioBtn,
+    RdField,
+    RdSearch,
+    RdCountry,
+    RdGenre,
+    RdFav,
+    RdList,
+    RdScroll,
+    RdPlay,
+    RdAdd,
+    RdAddAll,
 }
 
 pub struct Entry {
@@ -87,6 +102,21 @@ pub struct Config {
     pub playlist: Vec<String>,
     pub current: Option<usize>,
     pub eq_mem: HashMap<String, Vec<f32>>,
+    pub radio_visible: bool,
+    pub radio_has_pos: bool,
+    pub radio_pos: [i32; 2],
+    /// radio window height in skin pixels
+    pub radio_h: i32,
+    pub radio_favs: Vec<Station>,
+    /// names of the stations in the playlist, by address
+    pub stations: HashMap<String, String>,
+    /// seconds of crossfade between tracks; 0 = off
+    pub crossfade: u32,
+    pub mini: bool,
+    /// name of the skin folder; empty = the built-in skin
+    pub skin: String,
+    /// ask GitHub at start whether a newer SnazzAMP exists
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -96,7 +126,8 @@ impl Default for Config {
             has_pos: false,
             pos: [[0; 2]; 3],
             visible: [true; 3],
-            pl_h: crate::skin::PL_H,
+            // as tall as the player and the equalizer together, to stand beside them
+            pl_h: crate::skin::MAIN_H + crate::skin::EQ_H,
             volume: 0.8,
             balance: 0.0,
             shuffle: false,
@@ -111,6 +142,16 @@ impl Default for Config {
             playlist: Vec::new(),
             current: None,
             eq_mem: HashMap::new(),
+            radio_visible: false,
+            radio_has_pos: false,
+            radio_pos: [0; 2],
+            radio_h: crate::skin::MAIN_H + crate::skin::EQ_H,
+            radio_favs: Vec::new(),
+            stations: HashMap::new(),
+            crossfade: 0,
+            mini: false,
+            skin: String::new(),
+            check_updates: true,
         }
     }
 }
@@ -127,6 +168,11 @@ fn config_path() -> Option<PathBuf> {
             .join("SnazzAMP")
             .join("config.json"),
     )
+}
+
+/// The folder of the settings (and of skins, and of notes between two starts).
+pub fn config_dir() -> Option<PathBuf> {
+    config_path().and_then(|p| p.parent().map(PathBuf::from))
 }
 
 impl Config {
@@ -160,6 +206,9 @@ fn file_title(path: &Path) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    if net::is_url(path) {
+        return net::host_of(&path.to_string_lossy());
+    }
     stem.replace('_', " ")
 }
 
@@ -194,36 +243,79 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// The file names in a playlist: .m3u / .m3u8 (one per line, `#` lines are
+/// One line of a playlist: a file or a stream address, and for a stream the
+/// name the playlist gives it.
+#[derive(Debug, PartialEq)]
+pub struct PlItem {
+    pub path: PathBuf,
+    pub title: Option<String>,
+}
+
+/// The entries of a playlist: .m3u / .m3u8 (one per line, `#` lines are
 /// comments) or .pls (`File1=...`).  Relative names are relative to `base`.
-pub fn parse_playlist(text: &str, pls: bool, base: &Path) -> Vec<PathBuf> {
-    text.lines()
-        .map(str::trim)
-        .filter_map(|l| {
-            if pls {
-                let (key, value) = l.split_once('=')?;
-                let key = key.trim().to_lowercase();
-                let number = key.strip_prefix("file")?;
-                (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then(|| value.trim())
-            } else {
-                (!l.starts_with('#')).then_some(l)
+pub fn parse_playlist(text: &str, pls: bool, base: &Path) -> Vec<PlItem> {
+    let mut out: Vec<PlItem> = Vec::new();
+    // .pls: titles by number; .m3u: the #EXTINF line before an entry
+    let mut pls_titles: HashMap<String, String> = HashMap::new();
+    let mut numbers: Vec<String> = Vec::new();
+    let mut extinf: Option<String> = None;
+    for l in text.lines().map(str::trim) {
+        let (name, number) = if pls {
+            let Some((key, value)) = l.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_lowercase();
+            if let Some(n) = key.strip_prefix("title") {
+                pls_titles.insert(n.to_string(), value.trim().to_string());
+                continue;
             }
-        })
-        .map(|l| l.strip_prefix("file:///").unwrap_or(l))
-        // internet radio addresses are not files
-        .filter(|l| !l.is_empty() && !l.contains("://"))
-        .map(|l| {
-            let p = PathBuf::from(l);
+            match key.strip_prefix("file") {
+                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => (value.trim(), n.to_string()),
+                _ => continue,
+            }
+        } else if let Some(info) = l.strip_prefix("#EXTINF:") {
+            extinf = info
+                .split_once(',')
+                .map(|x| x.1.trim().to_string())
+                .filter(|t| !t.is_empty());
+            continue;
+        } else if l.starts_with('#') {
+            continue;
+        } else {
+            (l, String::new())
+        };
+        let title = extinf.take();
+        if name.is_empty() {
+            continue;
+        }
+        let path = if net::is_url_str(name) {
+            PathBuf::from(name)
+        } else {
+            let name = name.strip_prefix("file:///").unwrap_or(name);
+            if name.contains("://") {
+                // other kinds of addresses (mms, rtsp ...) cannot be played
+                continue;
+            }
+            let p = PathBuf::from(name);
             if p.is_absolute() {
                 p
             } else {
                 base.join(p)
             }
-        })
-        .collect()
+        };
+        let title = title.filter(|_| net::is_url(&path));
+        out.push(PlItem { path, title });
+        numbers.push(number);
+    }
+    for (item, n) in out.iter_mut().zip(numbers) {
+        if item.title.is_none() && net::is_url(&item.path) {
+            item.title = pls_titles.get(&n).filter(|t| !t.is_empty()).cloned();
+        }
+    }
+    out
 }
 
-fn read_playlist(path: &Path) -> Vec<PathBuf> {
+pub fn read_playlist(path: &Path) -> Vec<PlItem> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
@@ -289,6 +381,8 @@ pub struct State {
     pub bars: [f32; NB],
     pub peaks: [f32; NB],
     pub marquee: f32,
+    /// watchdog: the last position seen, and when it last changed
+    watch: (f64, std::time::Instant),
     pub show_remaining: bool,
     /// index into draw::VIS_STYLES
     pub vis_style: u8,
@@ -297,8 +391,26 @@ pub struct State {
     /// bars of the full-screen visualizer (only kept up to date while it is open)
     pub fbars: Vec<f32>,
     pub fpeaks: Vec<f32>,
+    /// heat of the fire visualizer: FH rows that show, and two rows of embers under them
+    pub fire: Vec<u8>,
+    /// the tongues of the fire: strength now and the strength each is moving to
+    tongues: Vec<(f32, f32)>,
     pub full_open: bool,
     pub seek_drag: Option<f32>,
+    /// the song a radio station says it is playing, or what the connection is doing
+    pub live: Option<String>,
+    /// a radio station played straight from the radio window, not from the list
+    pub station: Option<Entry>,
+    /// tracks to play next, before the list goes on (entry ids)
+    pub queue: Vec<u64>,
+    /// "find in the playlist": the text typed so far, and the chosen match
+    pub find: Option<String>,
+    pub find_sel: usize,
+    pub sleep_at: Option<std::time::Instant>,
+    /// sleep timer: stop when this track ends
+    pub sleep_eot: bool,
+    pub crossfade: u32,
+    fade_next: f32,
     pub on_top: bool,
     pub message: Option<String>,
     history: Vec<u64>,
@@ -352,13 +464,25 @@ impl State {
             bars: [0.0; NB],
             peaks: [0.0; NB],
             marquee: 0.0,
+            watch: (0.0, std::time::Instant::now()),
             show_remaining: cfg.show_remaining,
-            vis_style: cfg.vis_style.min(4),
+            vis_style: cfg.vis_style.min(5),
             wave: vec![0.0; 1024],
             fbars: vec![0.0; FB],
             fpeaks: vec![0.0; FB],
+            fire: vec![0; FW * (FH + 2)],
+            tongues: vec![(0.5, 0.5); FW / 6 + 2],
             full_open: false,
             seek_drag: None,
+            live: None,
+            station: None,
+            queue: Vec::new(),
+            find: None,
+            find_sel: 0,
+            sleep_at: None,
+            sleep_eot: false,
+            crossfade: cfg.crossfade.min(12),
+            fade_next: 0.0,
             on_top: cfg.on_top,
             message: None,
             history: Vec::new(),
@@ -379,29 +503,73 @@ impl State {
     /// Adds files, folders and playlists; returns the index of the first new entry.
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> Option<usize> {
         let mut files = Vec::new();
+        let mut items: Vec<PlItem> = Vec::new();
         for p in paths {
-            if p.is_dir() {
+            if net::is_url(p) {
+                items.push(PlItem {
+                    path: p.clone(),
+                    title: None,
+                });
+            } else if p.is_dir() {
                 walk(p, &mut files, 0);
+                items.extend(files.drain(..).map(|path| PlItem { path, title: None }));
             } else if is_playlist_file(p) {
-                files.extend(read_playlist(p));
+                items.extend(read_playlist(p));
             } else {
-                files.push(p.clone());
+                items.push(PlItem {
+                    path: p.clone(),
+                    title: None,
+                });
             }
         }
         let first = self.list.len();
-        for path in files {
+        for PlItem { path, title } in items {
             let id = self.next_id;
             self.next_id += 1;
-            let _ = self.scan_tx.send((id, path.clone()));
+            if !net::is_url(&path) {
+                let _ = self.scan_tx.send((id, path.clone()));
+            }
             self.list.push(Entry {
                 id,
-                title: file_title(&path),
+                title: title.unwrap_or_else(|| file_title(&path)),
                 path,
                 dur: None,
                 sel: false,
             });
         }
         (self.list.len() > first).then_some(first)
+    }
+
+    /// Puts a radio station into the list (once) and returns its row.
+    pub fn add_station(&mut self, name: &str, url: &str) -> usize {
+        let path = PathBuf::from(url.trim());
+        if let Some(i) = self.list.iter().position(|e| e.path == path) {
+            return i;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let title = if name.trim().is_empty() {
+            file_title(&path)
+        } else {
+            name.trim().to_string()
+        };
+        self.list.push(Entry {
+            id,
+            title,
+            path,
+            dur: None,
+            sel: false,
+        });
+        self.list.len() - 1
+    }
+
+    /// Stations keep the names they had when the program was closed.
+    pub fn name_stations(&mut self, names: &HashMap<String, String>) {
+        for e in self.list.iter_mut().filter(|e| net::is_url(&e.path)) {
+            if let Some(n) = names.get(&*e.path.to_string_lossy()) {
+                e.title = n.clone();
+            }
+        }
     }
 
     pub fn duration(&self) -> Option<f64> {
@@ -419,8 +587,9 @@ impl State {
     fn start_index(&mut self, i: usize) -> bool {
         let Some(entry) = self.list.get(i) else { return false };
         let path = entry.path.clone();
-        match self.engine.start(&path) {
+        match self.engine.start(&path, std::mem::take(&mut self.fade_next)) {
             Ok(info) => {
+                self.station = None;
                 let e = &mut self.list[i];
                 if info.duration.is_some() {
                     e.dur = info.duration;
@@ -454,6 +623,151 @@ impl State {
                 false
             }
         }
+    }
+
+    pub fn recover_output(&mut self) {
+        let pos = self.engine.position();
+        let Some(path) = self.now().map(|e| e.path.clone()) else {
+            return;
+        };
+        if !self.engine.reopen_output() {
+            self.message = Some("No sound device - waiting for one".into());
+            return;
+        }
+        match self.engine.start(&path, 0.0) {
+            Ok(_) => {
+                self.engine.seek(pos);
+                self.message = None;
+            }
+            Err(e) => self.message = Some(format!("{}: {}", file_title(&path), e)),
+        }
+    }
+
+    /// One step of the fire: the spectrum is the bed of embers, and heat
+    /// rises from it, swaying and cooling on the way up.
+    fn tick_fire(&mut self) {
+        let n = if self.full_open { FB } else { NB };
+        let level = |s: &State, i: usize| if s.full_open { s.fbars[i] } else { s.bars[i] };
+        let bass = (0..3.min(n)).map(|i| level(self, i)).sum::<f32>() / 3.0;
+        // tongues: places along the bed that burn stronger for a while, then weaker
+        for k in 0..self.tongues.len() {
+            if self.rand().is_multiple_of(9) {
+                self.tongues[k].1 = (self.rand() % 1000) as f32 / 1000.0;
+            }
+            let (now, to) = self.tongues[k];
+            self.tongues[k].0 = now + (to - now) * 0.12;
+        }
+        let mut strength = [0f32; FW];
+        for (x, s) in strength.iter_mut().enumerate() {
+            let t = x as f32 / 6.0;
+            let k = t as usize;
+            let f = t - k as f32;
+            let f = f * f * (3.0 - 2.0 * f);
+            *s = self.tongues[k].0 + (self.tongues[k + 1].0 - self.tongues[k].0) * f;
+        }
+        for (x, tongue) in strength.iter().enumerate() {
+            let t = x as f32 / (FW - 1) as f32 * (n - 1) as f32;
+            let i = (t as usize).min(n - 1);
+            let f = t - i as f32;
+            let v = level(self, i) + (level(self, (i + 1).min(n - 1)) - level(self, i)) * f;
+            let flicker = 0.72 + (self.rand() % 72) as f32 / 255.0;
+            // a kick of the bass drum lifts the whole fire a little
+            let heat = if v < 0.02 {
+                0.0
+            } else {
+                let base = (v * 2.1 + bass * 0.25).min(1.0).powf(0.7);
+                (base * flicker * (0.4 + 0.6 * tongue) * 255.0).min(255.0)
+            };
+            self.fire[FH * FW + x] = heat as u8;
+            self.fire[(FH + 1) * FW + x] = heat as u8;
+        }
+        for y in 0..FH {
+            for (x, tongue) in strength.iter().enumerate() {
+                let r = self.rand();
+                // taken from a little left or right below: that makes the flames sway
+                let sx = (x + (r % 3) as usize).saturating_sub(1).min(FW - 1);
+                let below = (y + 1) * FW;
+                let sum = self.fire[below + sx.saturating_sub(1)] as u32
+                    + self.fire[below + sx] as u32
+                    + self.fire[below + (sx + 1).min(FW - 1)] as u32
+                    + self.fire[below + FW + sx] as u32;
+                // between the tongues the heat is lost sooner
+                let cool = ((r >> 8) % (4 + ((1.0 - tongue) * 10.0) as u64)) as u32;
+                self.fire[y * FW + x] = (sum / 4).saturating_sub(cool) as u8;
+            }
+        }
+    }
+
+    /// What plays (or would play): the station from the radio window, else the current list entry.
+    pub fn now(&self) -> Option<&Entry> {
+        self.station
+            .as_ref()
+            .or_else(|| self.current.and_then(|c| self.list.get(c)))
+    }
+
+    /// Plays a radio station without putting it into the list.
+    pub fn play_url(&mut self, name: &str, url: &str) {
+        let path = PathBuf::from(url.trim());
+        let title = if name.trim().is_empty() {
+            file_title(&path)
+        } else {
+            name.trim().to_string()
+        };
+        match self.engine.start(&path, 0.0) {
+            Ok(info) => {
+                self.info = Some(info);
+                self.station = Some(Entry {
+                    id: 0,
+                    path,
+                    title,
+                    dur: None,
+                    sel: false,
+                });
+                self.play = Play::Playing;
+                self.marquee = 0.0;
+                self.message = None;
+            }
+            Err(e) => self.message = Some(format!("{title}: {e}")),
+        }
+    }
+
+    pub fn queue_pos(&self, id: u64) -> Option<usize> {
+        self.queue.iter().position(|q| *q == id)
+    }
+
+    /// Puts the selected entries at the end of the queue, or takes them out if they all are in it.
+    pub fn toggle_queue(&mut self) {
+        let ids: Vec<u64> = self.list.iter().filter(|e| e.sel).map(|e| e.id).collect();
+        if !ids.is_empty() && ids.iter().all(|id| self.queue.contains(id)) {
+            self.queue.retain(|q| !ids.contains(q));
+        } else {
+            for id in ids {
+                if !self.queue.contains(&id) {
+                    self.queue.push(id);
+                }
+            }
+        }
+    }
+
+    /// Rows whose title holds every word typed into "find".
+    pub fn find_matches(&self) -> Vec<usize> {
+        let Some(text) = &self.find else { return Vec::new() };
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        self.list
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let t = e.title.to_lowercase();
+                words.iter().all(|w| t.contains(w.as_str()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Is there a track for a crossfade to go to?
+    fn has_next(&self) -> bool {
+        let n = self.list.len();
+        !self.queue.is_empty() || (self.shuffle && n > 1) || self.repeat || self.current.is_some_and(|c| c + 1 < n)
     }
 
     /// Plays entry `i`; files that cannot be played are skipped in direction `dir`.
@@ -493,6 +807,13 @@ impl State {
                 self.play = Play::Playing;
             }
             _ => {
+                if let Some((name, url)) = self
+                    .station
+                    .as_ref()
+                    .map(|s| (s.title.clone(), s.path.to_string_lossy().to_string()))
+                {
+                    return self.play_url(&name, &url);
+                }
                 let i = self
                     .current
                     .or_else(|| self.list.iter().position(|e| e.sel))
@@ -523,9 +844,16 @@ impl State {
     }
 
     pub fn next(&mut self, manual: bool) {
+        self.station = None;
         let n = self.list.len();
         if n == 0 {
             return self.stop();
+        }
+        while !self.queue.is_empty() {
+            let id = self.queue.remove(0);
+            if let Some(i) = self.list.iter().position(|e| e.id == id) {
+                return self.play_index(i, 1);
+            }
         }
         let i = if self.shuffle && n > 1 {
             loop {
@@ -549,6 +877,7 @@ impl State {
     }
 
     pub fn prev(&mut self) {
+        self.station = None;
         let n = self.list.len();
         if n == 0 {
             return;
@@ -603,7 +932,9 @@ impl State {
 
     pub fn after_reorder(&mut self, cur_id: Option<u64>) {
         self.current = cur_id.and_then(|id| self.list.iter().position(|e| e.id == id));
-        if cur_id.is_some() && self.current.is_none() {
+        let list = &self.list;
+        self.queue.retain(|q| list.iter().any(|e| e.id == *q));
+        if cur_id.is_some() && self.current.is_none() && self.station.is_none() {
             self.stop();
             self.info = None;
         }
@@ -643,9 +974,58 @@ impl State {
                 changed = true;
             }
         }
-        if self.play == Play::Playing && self.engine.finished() {
-            self.next(false);
+        changed |= self.tick_stream();
+        self.engine.tick_fade();
+        if self.sleep_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.sleep_at = None;
+            self.stop();
             changed = true;
+        }
+        // crossfade: the next track comes in under the last seconds of this one
+        if self.crossfade > 0
+            && self.play == Play::Playing
+            && self.station.is_none()
+            && self.seek_drag.is_none()
+            && !self.sleep_eot
+            && self.has_next()
+        {
+            let xf = self.crossfade as f64;
+            if let Some(d) = self.duration() {
+                if d > xf * 3.0 && self.engine.position() >= d - xf {
+                    self.fade_next = xf as f32;
+                    self.next(false);
+                    changed = true;
+                }
+            }
+        }
+        if self.play == Play::Playing && self.engine.finished() {
+            // a station that could not be played leaves its reason on the display
+            let failed = self
+                .engine
+                .net
+                .as_ref()
+                .filter(|n| n.failed.load(std::sync::atomic::Ordering::Relaxed));
+            let why = failed.map(|n| n.state.lock().unwrap().clone());
+            let name = self.now().map(|e| e.title.clone());
+            if self.station.is_some() || self.sleep_eot {
+                self.sleep_eot = false;
+                self.stop();
+            } else {
+                self.next(false);
+            }
+            if let (Some(why), Some(name), Play::Stopped) = (why, name, self.play) {
+                self.message = Some(format!("{name}: {why}"));
+            }
+            changed = true;
+        }
+        // Sound that stands still while it should play means the output
+        // device is gone: connect to the current one and carry on from there.
+        let pos = self.engine.position();
+        if self.play != Play::Playing || pos != self.watch.0 {
+            self.watch = (pos, std::time::Instant::now());
+        } else if self.watch.1.elapsed().as_secs_f32() > 2.5 {
+            self.watch.1 = std::time::Instant::now();
+            self.recover_output();
         }
         // spectrum
         if self.play == Play::Playing {
@@ -675,6 +1055,44 @@ impl State {
             }
             self.wave.iter_mut().for_each(|w| *w *= 0.8);
         }
+        if self.vis_style == 5 {
+            self.tick_fire();
+        }
+        changed
+    }
+
+    /// Follows an internet stream: station name, song on air, bitrate.
+    fn tick_stream(&mut self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(net) = self.engine.net.clone() else {
+            return self.live.take().is_some();
+        };
+        let state = net.state.lock().unwrap().clone();
+        let song = net.title.lock().unwrap().clone();
+        let live = if !state.is_empty() { Some(state) } else { song };
+        let mut changed = live != self.live;
+        self.live = live;
+        if let Some(info) = self.info.as_mut() {
+            let (kbps, rate, ch) = (
+                net.kbps.load(Relaxed),
+                net.rate.load(Relaxed),
+                net.channels.load(Relaxed),
+            );
+            if rate > 0 {
+                (info.kbps, info.rate, info.channels) = (kbps, rate, ch);
+            }
+        }
+        // a station opened by its address gets its real name
+        let entry = match self.station.as_mut() {
+            Some(s) => Some(s),
+            None => self.current.and_then(|c| self.list.get_mut(c)),
+        };
+        if let (Some(name), Some(e)) = (net.name.lock().unwrap().clone(), entry) {
+            if e.title == file_title(&e.path) && e.title != name {
+                e.title = name;
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -693,6 +1111,13 @@ impl State {
         cfg.playlist = self.list.iter().map(|e| e.path.to_string_lossy().to_string()).collect();
         cfg.current = self.current;
         cfg.eq_mem = self.eq_mem.clone();
+        cfg.crossfade = self.crossfade;
+        cfg.stations = self
+            .list
+            .iter()
+            .filter(|e| net::is_url(&e.path))
+            .map(|e| (e.path.to_string_lossy().to_string(), e.title.clone()))
+            .collect();
     }
 
     /// Drag in the playlist: the selected rows travel `delta` rows.
@@ -775,25 +1200,31 @@ mod tests {
 
     #[test]
     fn reads_m3u_with_comments_and_relative_names() {
-        let text = "#EXTM3U\r\n#EXTINF:215,Artist - Song\r\nC:\\Music\\a.mp3\r\nsub\\b.flac\r\n\r\nhttp://radio.example/stream\r\n";
+        let text = "#EXTM3U\r\n#EXTINF:215,Artist - Song\r\nC:\\Music\\a.mp3\r\nsub\\b.flac\r\n\r\n#EXTINF:-1,Radio One\r\nhttp://radio.example/stream\r\nmms://old.example/x\r\n";
         let got = parse_playlist(text, false, Path::new("D:\\Lists"));
+        let item = |p: &str, t: Option<&str>| PlItem {
+            path: PathBuf::from(p),
+            title: t.map(str::to_string),
+        };
         assert_eq!(
             got,
             [
-                PathBuf::from("C:\\Music\\a.mp3"),
-                PathBuf::from("D:\\Lists\\sub\\b.flac")
+                item("C:\\Music\\a.mp3", None),
+                item("D:\\Lists\\sub\\b.flac", None),
+                item("http://radio.example/stream", Some("Radio One")),
             ]
         );
     }
 
     #[test]
     fn reads_pls() {
-        let text = "[playlist]\nFile1=C:\\Music\\a.mp3\nTitle1=Song\nLength1=215\nfile2 = b.ogg\nNumberOfEntries=2\nVersion=2\n";
+        let text = "[playlist]\nFile1=C:\\Music\\a.mp3\nTitle1=Song\nLength1=215\nfile2 = b.ogg\nFile3=https://radio.example/live\nTitle3=Radio Two\nNumberOfEntries=3\nVersion=2\n";
         let got = parse_playlist(text, true, Path::new("D:\\Lists"));
-        assert_eq!(
-            got,
-            [PathBuf::from("C:\\Music\\a.mp3"), PathBuf::from("D:\\Lists\\b.ogg")]
-        );
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].path, PathBuf::from("C:\\Music\\a.mp3"));
+        assert_eq!(got[1].path, PathBuf::from("D:\\Lists\\b.ogg"));
+        assert_eq!(got[2].title.as_deref(), Some("Radio Two"));
+        assert_eq!(got[0].title, None);
     }
 
     #[test]

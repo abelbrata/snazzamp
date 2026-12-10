@@ -16,6 +16,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
 use crate::midi;
+use crate::net;
 
 /// Centre frequencies of the ten equalizer sliders (as printed on the skin).
 pub const BANDS: [f32; 10] = [
@@ -76,6 +77,8 @@ struct TrackCtl {
     pos_ms: AtomicU64,
     finished: AtomicBool,
     seek: Mutex<Option<f64>>,
+    /// set on a track that fades out under the next one: it no longer feeds the visualizer
+    quiet: AtomicBool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +88,118 @@ pub struct TrackInfo {
     pub channels: u32,
     pub kbps: u32,
     pub title: Option<String>,
+}
+
+/// Everything worth showing about a file: tags, technical data, cover picture.
+pub struct Details {
+    pub rows: Vec<(String, String)>,
+    pub cover: Option<image::RgbaImage>,
+}
+
+fn tag_label(key: StandardTagKey) -> Option<(usize, &'static str)> {
+    Some(match key {
+        StandardTagKey::TrackTitle => (0, "Title"),
+        StandardTagKey::Artist => (1, "Artist"),
+        StandardTagKey::Album => (2, "Album"),
+        StandardTagKey::AlbumArtist => (3, "Album artist"),
+        StandardTagKey::Date => (4, "Year"),
+        StandardTagKey::Genre => (5, "Genre"),
+        StandardTagKey::TrackNumber => (6, "Track"),
+        StandardTagKey::Composer => (7, "Composer"),
+        _ => return None,
+    })
+}
+
+pub fn details(path: &Path) -> Details {
+    let mut tags: Vec<(usize, String, String)> = Vec::new();
+    let mut cover = None;
+    let mut rows = Vec::new();
+    if net::is_url(path) {
+        rows.push(("Address".to_string(), path.to_string_lossy().to_string()));
+        return Details { rows, cover };
+    }
+    if !is_midi(path) {
+        let mut take = |rev: &MetadataRevision| {
+            for t in rev.tags() {
+                let Some((order, label)) = t.std_key.and_then(tag_label) else {
+                    continue;
+                };
+                let v = t
+                    .value
+                    .to_string()
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                    .to_string();
+                if !v.is_empty() && !tags.iter().any(|x| x.0 == order) {
+                    tags.push((order, label.to_string(), v));
+                }
+            }
+            if cover.is_none() {
+                cover = rev
+                    .visuals()
+                    .first()
+                    .and_then(|v| image::load_from_memory(&v.data).ok())
+                    .map(|i| i.to_rgba8());
+            }
+        };
+        if let Ok(file) = File::open(path) {
+            let mss = MediaSourceStream::new(Box::new(file), Default::default());
+            let mut hint = Hint::new();
+            if let Some(e) = ext_of(path) {
+                hint.with_extension(&e);
+            }
+            let probed = symphonia::default::get_probe().format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            );
+            if let Ok(mut probed) = probed {
+                if let Some(m) = probed.metadata.get() {
+                    if let Some(rev) = m.current() {
+                        take(rev);
+                    }
+                }
+                if let Some(rev) = probed.format.metadata().current() {
+                    take(rev);
+                }
+            }
+        }
+    }
+    tags.sort_by_key(|t| t.0);
+    rows.extend(tags.into_iter().map(|t| (t.1, t.2)));
+    if let Some(i) = probe(path) {
+        if let Some(d) = i.duration {
+            let s = d as u64;
+            rows.push(("Length".into(), format!("{}:{:02}", s / 60, s % 60)));
+        }
+        let mut tech = Vec::new();
+        if let Some(e) = ext_of(path) {
+            tech.push(e.to_uppercase());
+        }
+        if i.kbps > 0 {
+            tech.push(format!("{} kbps", i.kbps));
+        }
+        if i.rate > 0 {
+            tech.push(format!("{} Hz", i.rate));
+        }
+        match i.channels {
+            1 => tech.push("mono".into()),
+            2 => tech.push("stereo".into()),
+            n if n > 2 => tech.push(format!("{n} channels")),
+            _ => {}
+        }
+        rows.push(("Format".into(), tech.join(", ")));
+    }
+    if let Ok(m) = std::fs::metadata(path) {
+        rows.push(("Size".into(), format!("{:.1} MB", m.len() as f64 / 1_048_576.0)));
+    }
+    if let Some(n) = path.file_name() {
+        rows.push(("File".into(), n.to_string_lossy().to_string()));
+    }
+    if let Some(d) = path.parent() {
+        rows.push(("Folder".into(), d.to_string_lossy().to_string()));
+    }
+    Details { rows, cover }
 }
 
 /// A stream of interleaved stereo samples.
@@ -129,14 +244,35 @@ fn open_format(path: &Path) -> Result<(Box<dyn FormatReader>, Option<String>), S
     if let Some(e) = ext_of(path) {
         hint.with_extension(&e);
     }
-    let mut probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| e.to_string())?;
+    let probe = symphonia::default::get_probe();
+    let (fo, mo) = (FormatOptions::default(), MetadataOptions::default());
+    let mut probed = match probe.format(&hint, mss, &fo, &mo) {
+        Ok(p) => p,
+        Err(e) => {
+            // A tag the reader cannot handle (compressed ID3v2 frames, for one)
+            // must not cost the music: try again from behind the tag.
+            let sound = sound_after_id3(path).ok_or(e.to_string())?;
+            let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(sound)), Default::default());
+            probe.format(&hint, mss, &fo, &mo).map_err(|e| e.to_string())?
+        }
+    };
     let mut title = probed.format.metadata().current().and_then(tags_title);
     if title.is_none() {
         title = probed.metadata.get().and_then(|m| m.current().and_then(tags_title));
     }
     Ok((probed.format, title))
+}
+
+/// The bytes of a file behind its ID3v2 tag; None when it has no such tag.
+fn sound_after_id3(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let h = bytes.get(..10)?;
+    if &h[..3] != b"ID3" || h[6..10].iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let size = h[6..10].iter().fold(0usize, |n, &b| (n << 7) | b as usize);
+    let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
+    bytes.get(10 + size + footer..).map(<[u8]>::to_vec)
 }
 
 fn file_info(path: &Path, format: &dyn FormatReader, title: Option<String>) -> Result<(u32, TrackInfo), String> {
@@ -191,7 +327,7 @@ pub fn probe(path: &Path) -> Option<TrackInfo> {
     file_info(path, format.as_ref(), title).ok().map(|(_, i)| i)
 }
 
-struct SymGen {
+pub(crate) struct SymGen {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -236,6 +372,45 @@ impl SymGen {
         info.rate = g.rate;
         info.channels = channels;
         Ok((g, info))
+    }
+
+    /// A stream that cannot be rewound (internet radio); `ext` says what the
+    /// server called it.  Also returns the number of channels.
+    pub(crate) fn from_stream(mss: MediaSourceStream, ext: &str) -> Result<(SymGen, u32), String> {
+        let mut hint = Hint::new();
+        if !ext.is_empty() {
+            hint.with_extension(ext);
+        }
+        let format = symphonia::default::get_probe()
+            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(|e| e.to_string())?
+            .format;
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or("no audio track")?;
+        let (track_id, params) = (track.id, track.codec_params.clone());
+        let decoder = symphonia::default::get_codecs()
+            .make(&params, &DecoderOptions::default())
+            .map_err(|e| e.to_string())?;
+        let mut g = SymGen {
+            format,
+            decoder,
+            track_id,
+            rate: params.sample_rate.unwrap_or(44100),
+            tb: params.time_base,
+            sbuf: None,
+            sbuf_frames: 0,
+            pending: Vec::new(),
+        };
+        let mut first = Vec::new();
+        let mut channels = 2;
+        if !g.decode_next(&mut first, Some(&mut channels)) {
+            return Err("cannot decode this stream".into());
+        }
+        g.pending = first;
+        Ok((g, channels))
     }
 
     fn decode_next(&mut self, out: &mut Vec<f32>, mut first: Option<&mut u32>) -> bool {
@@ -417,6 +592,9 @@ impl TrackSource {
                 *s = s.signum() * (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh());
             }
         }
+        if self.ctl.quiet.load(Relaxed) {
+            return;
+        }
         let mut vis = self.shared.vis.lock().unwrap();
         for f in self.buf.as_chunks::<2>().0 {
             let p = vis.pos;
@@ -443,7 +621,9 @@ impl Iterator for TrackSource {
             self.buf.truncate(self.buf.len() & !1);
             self.refresh();
             self.process();
-            self.ctl.pos_ms.store(self.frames * 1000 / self.rate as u64, Relaxed);
+            if !self.ctl.quiet.load(Relaxed) {
+                self.ctl.pos_ms.store(self.frames * 1000 / self.rate as u64, Relaxed);
+            }
         }
         let ch = self.idx & 1;
         let s = self.buf[self.idx] * self.gain[ch];
@@ -477,14 +657,34 @@ pub struct Engine {
     pub shared: Arc<Shared>,
     ctl: Option<Arc<TrackCtl>>,
     pub rate: u32,
+    /// set while an internet stream plays
+    pub net: Option<Arc<net::NetStatus>>,
+    /// crossfade: the track on its way out, and the one on its way in
+    fading: Option<(rodio::Sink, std::time::Instant, f32)>,
+    fade_in: Option<(std::time::Instant, f32)>,
 }
 
 impl Engine {
-    pub fn new() -> Engine {
-        let (stream, handle) = match rodio::OutputStream::try_default() {
+    fn open_output() -> (Option<rodio::OutputStream>, Option<rodio::OutputStreamHandle>) {
+        match rodio::OutputStream::try_default() {
             Ok((s, h)) => (Some(s), Some(h)),
             Err(_) => (None, None),
-        };
+        }
+    }
+
+    /// Connects again to whatever is the default sound device now.  Needed
+    /// when the device that was playing went away (headphones unplugged,
+    /// Bluetooth off, a monitor with speakers asleep): its stream is dead.
+    pub fn reopen_output(&mut self) -> bool {
+        self.stop();
+        self.handle = None;
+        self._stream = None;
+        (self._stream, self.handle) = Engine::open_output();
+        self.handle.is_some()
+    }
+
+    pub fn new() -> Engine {
+        let (stream, handle) = Engine::open_output();
         Engine {
             _stream: stream,
             handle,
@@ -501,6 +701,9 @@ impl Engine {
             }),
             ctl: None,
             rate: 44100,
+            net: None,
+            fading: None,
+            fade_in: None,
         }
     }
 
@@ -516,10 +719,33 @@ impl Engine {
     }
 
     /// Loads `path` and starts playing it.
-    pub fn start(&mut self, path: &Path) -> Result<TrackInfo, String> {
+    /// Starts a track.  With `fade` seconds above zero the track that plays
+    /// now fades out under it instead of being cut.
+    pub fn start(&mut self, path: &Path, fade: f32) -> Result<TrackInfo, String> {
+        let old = if fade > 0.0 {
+            self.sink.take().zip(self.ctl.take())
+        } else {
+            None
+        };
         self.stop();
+        if let Some((sink, ctl)) = old {
+            ctl.quiet.store(true, Relaxed);
+            let now = std::time::Instant::now();
+            self.fading = Some((sink, now, fade));
+            self.fade_in = Some((now, fade));
+        }
         let handle = self.handle.as_ref().ok_or("no audio output device")?;
-        let (gen, info): (Box<dyn Gen>, TrackInfo) = if is_midi(path) {
+        let (gen, info): (Box<dyn Gen>, TrackInfo) = if net::is_url(path) {
+            // the connection is made on its own thread; the sound follows when it is there
+            let (g, status) = net::NetGen::open(&path.to_string_lossy());
+            self.net = Some(status);
+            let info = TrackInfo {
+                rate: net::OUT_RATE,
+                channels: 2,
+                ..Default::default()
+            };
+            (Box::new(g), info)
+        } else if is_midi(path) {
             let (g, i) = midi::MidiGen::open(path)?;
             (Box::new(g), i)
         } else {
@@ -530,6 +756,7 @@ impl Engine {
             pos_ms: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             seek: Mutex::new(None),
+            quiet: AtomicBool::new(false),
         });
         let rate = gen.rate().max(1);
         let src = TrackSource {
@@ -548,6 +775,9 @@ impl Engine {
             gain: [0.0; 2],
         };
         let sink = rodio::Sink::try_new(handle).map_err(|e| e.to_string())?;
+        if self.fade_in.is_some() {
+            sink.set_volume(0.0);
+        }
         sink.append(src);
         self.sink = Some(sink);
         self.ctl = Some(ctl);
@@ -555,19 +785,42 @@ impl Engine {
         Ok(info)
     }
 
+    /// Moves a crossfade along; called from the window thread's tick.
+    pub fn tick_fade(&mut self) {
+        if let Some((sink, t0, d)) = &self.fading {
+            let k = t0.elapsed().as_secs_f32() / d.max(0.1);
+            if k >= 1.0 {
+                self.fading = None;
+            } else {
+                sink.set_volume((1.0 - k).sqrt());
+            }
+        }
+        if let Some((t0, d)) = self.fade_in {
+            let k = (t0.elapsed().as_secs_f32() / d.max(0.1)).min(1.0);
+            if let Some(s) = &self.sink {
+                s.set_volume(k.sqrt());
+            }
+            if k >= 1.0 {
+                self.fade_in = None;
+            }
+        }
+    }
     pub fn pause(&self) {
-        if let Some(s) = &self.sink {
+        for s in self.sink.iter().chain(self.fading.iter().map(|f| &f.0)) {
             s.pause();
         }
     }
     pub fn resume(&self) {
-        if let Some(s) = &self.sink {
+        for s in self.sink.iter().chain(self.fading.iter().map(|f| &f.0)) {
             s.play();
         }
     }
     pub fn stop(&mut self) {
+        self.fading = None;
+        self.fade_in = None;
         self.sink = None;
         self.ctl = None;
+        self.net = None;
         let mut vis = self.shared.vis.lock().unwrap();
         vis.buf.fill(0.0);
     }
@@ -585,6 +838,29 @@ impl Engine {
     pub fn finished(&self) -> bool {
         self.ctl.as_ref().is_some_and(|c| c.finished.load(Relaxed))
     }
+}
+
+/// Decodes a whole file without playing it: (seconds decoded, seconds the
+/// file claims to have).  For `--check`.
+pub fn check(path: &Path) -> Result<(f64, Option<f64>), String> {
+    let run = || -> Result<(f64, Option<f64>), String> {
+        let (mut gen, info): (Box<dyn Gen>, TrackInfo) = if is_midi(path) {
+            let (g, i) = midi::MidiGen::open(path)?;
+            (Box::new(g), i)
+        } else {
+            let (g, i) = SymGen::open(path)?;
+            (Box::new(g), i)
+        };
+        let rate = gen.rate().max(1);
+        let mut buf = Vec::new();
+        let mut frames = 0u64;
+        while gen.fill(&mut buf) && buf.len() >= 2 {
+            frames += buf.len() as u64 / 2;
+            buf.clear();
+        }
+        Ok((frames as f64 / rate as f64, info.duration))
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("PANIC in decoder".into()))
 }
 
 // ----------------------------------------------------------------- spectrum
