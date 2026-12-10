@@ -117,6 +117,10 @@ pub struct Config {
     pub skin: String,
     /// ask GitHub at start whether a newer SnazzAMP exists
     pub check_updates: bool,
+    /// an icon in the notification area
+    pub tray: bool,
+    /// the close button hides the player into the tray instead of ending it
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -152,6 +156,8 @@ impl Default for Config {
             mini: false,
             skin: String::new(),
             check_updates: true,
+            tray: true,
+            close_to_tray: false,
         }
     }
 }
@@ -641,6 +647,36 @@ impl State {
             }
             Err(e) => self.message = Some(format!("{}: {}", file_title(&path), e)),
         }
+    }
+
+    /// Changes a music file on disk.  If it is the one that plays, the player
+    /// lets go of it first and goes on at the same place afterwards.
+    pub fn rewrite_file(&mut self, path: &Path, change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mine = self.station.is_none() && self.play != Play::Stopped && self.now().is_some_and(|e| e.path == path);
+        let pos = self.engine.position();
+        if mine {
+            self.engine.stop();
+        }
+        let done = change();
+        if mine {
+            match self.engine.start(path, 0.0) {
+                Ok(_) => {
+                    self.engine.seek(pos);
+                    if self.play == Play::Paused {
+                        self.engine.pause();
+                    }
+                }
+                Err(e) => {
+                    self.play = Play::Stopped;
+                    self.message = Some(format!("{}: {}", file_title(path), e));
+                }
+            }
+        }
+        // the playlist shows the new title
+        for e in self.list.iter().filter(|e| e.path == path) {
+            let _ = self.scan_tx.send((e.id, e.path.clone()));
+        }
+        done
     }
 
     /// One step of the fire: the spectrum is the bed of embers, and heat

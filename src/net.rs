@@ -61,9 +61,34 @@ pub fn newer(a: &str, b: &str) -> bool {
     x > y
 }
 
+/// A newer release: its version and, when the release has one, its installer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    pub version: String,
+    /// where the installer is, and the SHA-256 GitHub gives for it
+    pub setup: Option<(String, String)>,
+}
+
+/// Installers are taken from this repository's releases only.
+const DOWNLOADS: &str = "https://github.com/abelbrata/snazzamp/releases/download/";
+
+/// The installer of a release, from GitHub's description of the release.
+fn setup_asset(release: &serde_json::Value) -> Option<(String, String)> {
+    release["assets"].as_array()?.iter().find_map(|a| {
+        let name = a["name"].as_str()?;
+        let url = a["browser_download_url"].as_str()?;
+        let digest = a["digest"].as_str()?.strip_prefix("sha256:")?;
+        let good = name.ends_with("-setup.exe")
+            && url.starts_with(DOWNLOADS)
+            && digest.len() == 64
+            && digest.chars().all(|c| c.is_ascii_hexdigit());
+        good.then(|| (url.to_string(), digest.to_lowercase()))
+    })
+}
+
 /// Asks GitHub, in the background, for the newest release; the answer comes
 /// only when that is newer than `mine`.
-pub fn check_update(mine: String) -> Receiver<String> {
+pub fn check_update(mine: String) -> Receiver<Update> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let Ok(resp) = agent()
@@ -83,10 +108,89 @@ pub fn check_update(mine: String) -> Receiver<String> {
             .trim_start_matches(['v', 'V'])
             .to_string();
         if !tag.is_empty() && newer(&tag, &mine) {
-            let _ = tx.send(tag);
+            let _ = tx.send(Update {
+                setup: setup_asset(&v),
+                version: tag,
+            });
         }
     });
     rx
+}
+
+/// How fetching an update goes.
+pub enum Fetch {
+    /// percent done
+    Progress(u32),
+    /// the checked installer
+    Done(PathBuf),
+    Failed(String),
+}
+
+/// Fetches the installer of an update into `dir`, in the background, and
+/// checks it against the SHA-256 GitHub gives. Nothing is run here.
+pub fn fetch_update(update: &Update, dir: PathBuf) -> Receiver<Fetch> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let update = update.clone();
+    std::thread::spawn(move || {
+        let done = fetch_setup(&update, &dir, |p| {
+            let _ = tx.send(Fetch::Progress(p));
+        });
+        let _ = tx.send(match done {
+            Ok(path) => Fetch::Done(path),
+            Err(e) => Fetch::Failed(e),
+        });
+    });
+    rx
+}
+
+fn fetch_setup(update: &Update, dir: &Path, progress: impl Fn(u32)) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    const LIMIT: u64 = 200 << 20;
+    let (url, digest) = update.setup.as_ref().ok_or("this release has no installer")?;
+    if !url.starts_with(DOWNLOADS) {
+        return Err("the installer is not on the SnazzAMP release page".into());
+    }
+    let resp = agent().get(url).call().map_err(|e| e.to_string())?;
+    let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let version: String = update
+        .version
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let path = dir.join(format!("SnazzAMP-{version}-setup.exe"));
+    let part = dir.join("download.part");
+    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    let mut reader = resp.into_reader();
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    let (mut got, mut shown) = (0u64, u32::MAX);
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        got += n as u64;
+        if got > LIMIT {
+            return Err("the download is larger than an installer can be".into());
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        let p = (got * 100).checked_div(total).unwrap_or(0).min(100) as u32;
+        if p != shown {
+            shown = p;
+            progress(p);
+        }
+    }
+    drop(file);
+    let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if &sum != digest {
+        let _ = std::fs::remove_file(&part);
+        return Err("the download does not match the release (checksum differs)".into());
+    }
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 fn agent() -> ureq::Agent {
@@ -786,6 +890,25 @@ impl Radio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_comes_from_our_releases_only() {
+        let sum = "a".repeat(64);
+        let rel = |url: &str, digest: &str| {
+            serde_json::json!({"assets": [
+                {"name": "SnazzAMP-9.9.9-windows-x64-portable.zip", "browser_download_url": url, "digest": digest},
+                {"name": "SnazzAMP-9.9.9-windows-x64-setup.exe", "browser_download_url": url, "digest": digest},
+            ]})
+        };
+        let ours =
+            "https://github.com/abelbrata/snazzamp/releases/download/v9.9.9/SnazzAMP-9.9.9-windows-x64-setup.exe";
+        let digest = format!("sha256:{sum}");
+        assert_eq!(setup_asset(&rel(ours, &digest)), Some((ours.to_string(), sum.clone())));
+        assert_eq!(setup_asset(&rel("https://example.com/setup.exe", &digest)), None);
+        assert_eq!(setup_asset(&rel(ours, "sha256:1234")), None);
+        assert_eq!(setup_asset(&rel(ours, &format!("md5:{sum}"))), None);
+        assert_eq!(setup_asset(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn versions_compare_as_numbers() {

@@ -8,9 +8,11 @@ mod draw;
 mod gfx;
 mod midi;
 mod net;
+mod shell;
 mod skin;
 mod smtc;
 mod state;
+mod tags;
 mod win;
 
 use std::num::NonZeroU32;
@@ -79,7 +81,23 @@ struct Opts {
     template: Option<PathBuf>,
     /// test mode: look for an update as if this were the given version
     update_test: Option<String>,
+    /// test mode: fetch and check the update into this folder, run nothing
+    update_fetch: Option<PathBuf>,
+    /// test mode: make the tray icon and taskbar buttons, hide to the tray and come back
+    shell_test: bool,
+    /// test mode: change the tags of the file in the info window and save them
+    tag_test: bool,
 }
+
+/// The tag editor of the info window while it is open.
+struct TagEdit {
+    fields: [String; 6],
+    focus: usize,
+    cover: tags::Cover,
+    note: String,
+}
+
+const TAG_HINT: &str = "Tab: next field    Enter: save    Esc: cancel";
 
 struct Win {
     window: Rc<Window>,
@@ -270,9 +288,18 @@ struct App {
     info_rows: Vec<(String, String)>,
     info_cover: Option<gfx::Image>,
     info_cursor: (i32, i32),
+    /// the file the info window is about
+    info_path: PathBuf,
+    tag_edit: Option<TagEdit>,
     /// cover of the playing track for the full-screen visualizer: (file, picture)
     full_cover: Option<(PathBuf, Option<gfx::Image>)>,
     smtc: Option<smtc::Smtc>,
+    /// tray icon and taskbar buttons
+    shell: Option<shell::Shell>,
+    tray: bool,
+    close_to_tray: bool,
+    /// all windows are hidden; the player lives in the tray
+    in_tray: bool,
     record_done: bool,
     /// set while this is the one running SnazzAMP: other starts leave notes here
     instance: Option<Instance>,
@@ -280,9 +307,13 @@ struct App {
     skin_name: String,
     skin_dir: Option<PathBuf>,
     check_updates: bool,
-    update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    update_rx: Option<std::sync::mpsc::Receiver<net::Update>>,
+    /// the installer of the update on its way here
+    fetch_rx: Option<std::sync::mpsc::Receiver<net::Fetch>>,
+    /// test mode: how the fetch ended
+    fetch_log: Option<String>,
     /// a newer version that GitHub offers
-    update: Option<String>,
+    update: Option<net::Update>,
 }
 
 /// Only one SnazzAMP runs.  A second start writes what it was asked to open
@@ -551,6 +582,9 @@ impl App {
                     }
                 }
                 _ => {
+                    if self.in_tray {
+                        self.set_in_tray(false);
+                    }
                     let w = &self.wins[MAIN].window;
                     w.set_minimized(false);
                     w.focus_window();
@@ -566,6 +600,7 @@ impl App {
         self.skin_name = name.to_string();
         self.skin_dir = dir;
         self.skin = Skin::new(self.skin.scale, self.skin_dir.as_deref());
+        skin::use_colors(self.skin_dir.as_deref());
         self.mark_all();
     }
 
@@ -598,6 +633,7 @@ impl App {
             ok &= save_png(&c, &guide.join(format!("{name}.png")));
         }
         ok &= std::fs::write(dir.join("README.txt"), SKIN_README).is_ok();
+        ok &= std::fs::write(dir.join("colors.json"), skin::Colors::DEFAULT.to_json()).is_ok();
         ok
     }
 
@@ -692,15 +728,139 @@ impl App {
 
     // ---------------------------------------------------------- track info
 
-    fn open_info(&mut self, el: &ActiveEventLoop, path: &std::path::Path) {
+    /// A cover picture at the size of its frame in the info window.
+    fn cover_image(&self, img: &image::RgbaImage) -> gfx::Image {
+        let side = self.skin.s(340);
+        let k = side as f32 / img.width().max(img.height()).max(1) as f32;
+        let (w, h) = ((img.width() as f32 * k) as i32, (img.height() as f32 * k) as i32);
+        gfx::to_image(img, w.max(1), h.max(1))
+    }
+
+    /// Reads what the info window shows about a file.
+    fn load_info(&mut self, path: &std::path::Path) {
         let d = audio::details(path);
         self.info_rows = d.rows;
-        let side = self.skin.s(340);
-        self.info_cover = d.cover.map(|img| {
-            let k = side as f32 / img.width().max(img.height()).max(1) as f32;
-            let (w, h) = ((img.width() as f32 * k) as i32, (img.height() as f32 * k) as i32);
-            gfx::to_image(&img, w.max(1), h.max(1))
-        });
+        self.info_cover = d.cover.map(|img| self.cover_image(&img));
+        self.info_path = path.to_path_buf();
+        if let Some(w) = &self.info_win {
+            w.window.request_redraw();
+        }
+    }
+
+    fn begin_tag_edit(&mut self) {
+        if !tags::can_edit(&self.info_path) {
+            return;
+        }
+        match tags::read(&self.info_path) {
+            Ok(fields) => {
+                self.tag_edit = Some(TagEdit {
+                    fields,
+                    focus: 0,
+                    cover: tags::Cover::Keep,
+                    note: TAG_HINT.into(),
+                })
+            }
+            Err(e) => self.st.message = Some(format!("Cannot read the tags: {e}")),
+        }
+        self.mark(MAIN);
+    }
+
+    fn cancel_tag_edit(&mut self) {
+        if self.tag_edit.take().is_some() {
+            // a picture that was chosen and not saved goes away again
+            let path = self.info_path.clone();
+            self.load_info(&path);
+        }
+    }
+
+    fn save_tags(&mut self) {
+        let Some(mut ed) = self.tag_edit.take() else { return };
+        let path = self.info_path.clone();
+        let (fields, cover) = (ed.fields.clone(), ed.cover.clone());
+        match self.st.rewrite_file(&path, || tags::write(&path, &fields, &cover)) {
+            Ok(()) => {
+                self.st.message = Some("Tags saved".into());
+                self.load_info(&path);
+            }
+            Err(e) => {
+                ed.note = format!("Not saved: {e}");
+                self.tag_edit = Some(ed);
+            }
+        }
+        self.mark_all();
+    }
+
+    /// Lets the user choose a picture file as the new cover.
+    fn pick_cover(&mut self) {
+        let Some(file) = self
+            .dialog("Cover picture")
+            .add_filter("Pictures", &["jpg", "jpeg", "png"])
+            .pick_file()
+        else {
+            return;
+        };
+        let note = match std::fs::metadata(&file).map(|m| m.len()) {
+            Ok(n) if n > tags::MAX_COVER => "That picture is larger than 10 MB".to_string(),
+            Ok(_) => match std::fs::read(&file) {
+                Ok(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        self.info_cover = Some(self.cover_image(&img.to_rgba8()));
+                        if let Some(ed) = self.tag_edit.as_mut() {
+                            ed.cover = tags::Cover::Set(bytes);
+                        }
+                        "New picture - saved with SAVE".to_string()
+                    }
+                    Err(_) => "That file is not a JPEG or PNG picture".to_string(),
+                },
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
+        if let Some(ed) = self.tag_edit.as_mut() {
+            ed.note = note;
+        }
+    }
+
+    fn tag_key(&mut self, event: &KeyEvent) {
+        let ctrl = self.mods.control_key();
+        let shift = self.mods.shift_key();
+        let Some(ed) = self.tag_edit.as_mut() else { return };
+        let n = ed.fields.len();
+        let push = |ed: &mut TagEdit, text: &str| {
+            let f = ed.focus;
+            for ch in text.chars() {
+                let fits = ed.fields[f].chars().count() < if tags::digits_only(f) { 4 } else { tags::MAX_LEN };
+                if fits && !ch.is_control() && (!tags::digits_only(f) || ch.is_ascii_digit()) {
+                    ed.fields[f].push(ch);
+                }
+            }
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.cancel_tag_edit(),
+            Key::Named(NamedKey::Enter) => self.save_tags(),
+            Key::Named(NamedKey::Tab) if shift => ed.focus = (ed.focus + n - 1) % n,
+            Key::Named(NamedKey::ArrowUp) => ed.focus = (ed.focus + n - 1) % n,
+            Key::Named(NamedKey::Tab | NamedKey::ArrowDown) => ed.focus = (ed.focus + 1) % n,
+            Key::Named(NamedKey::Backspace) if ctrl => ed.fields[ed.focus].clear(),
+            Key::Named(NamedKey::Backspace) => {
+                ed.fields[ed.focus].pop();
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("v") => {
+                if let Some(text) = win::clipboard_text() {
+                    push(ed, text.lines().next().unwrap_or(""));
+                }
+            }
+            _ => {
+                if let (Some(t), false) = (&event.text, ctrl) {
+                    push(ed, t);
+                }
+            }
+        }
+    }
+
+    fn open_info(&mut self, el: &ActiveEventLoop, path: &std::path::Path) {
+        self.tag_edit = None;
+        self.load_info(path);
         if let Some(w) = &self.info_win {
             w.window.request_redraw();
             w.window.focus_window();
@@ -751,11 +911,27 @@ impl App {
             fonts,
             info_rows,
             info_cover,
+            info_path,
+            tag_edit,
             ..
         } = self;
         let Some(w) = info_win else { return };
         if fit_canvas(w) {
-            draw::draw_info(&mut w.canvas, skin, fonts, info_rows, info_cover.as_ref());
+            let edit = tag_edit.as_ref().map(|e| draw::InfoEdit {
+                fields: &e.fields,
+                focus: e.focus,
+                note: &e.note,
+            });
+            let can_edit = tags::can_edit(info_path);
+            draw::draw_info(
+                &mut w.canvas,
+                skin,
+                fonts,
+                info_rows,
+                info_cover.as_ref(),
+                can_edit,
+                edit,
+            );
             present(w);
         }
     }
@@ -763,27 +939,69 @@ impl App {
     fn info_event(&mut self, event: WindowEvent) {
         let close = self.skin.r(draw::INFO_CLOSE);
         let Some(w) = &self.info_win else { return };
+        let (x, y) = self.info_cursor;
         match event {
-            WindowEvent::CloseRequested => self.info_win = None,
+            WindowEvent::CloseRequested => {
+                self.tag_edit = None;
+                self.info_win = None;
+            }
             WindowEvent::RedrawRequested => self.redraw_info(),
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => self.info_cursor = (position.x as i32, position.y as i32),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                if close.contains(self.info_cursor.0, self.info_cursor.1) {
+                if close.contains(x, y) {
+                    self.tag_edit = None;
                     self.info_win = None;
+                    return;
+                }
+                if self.tag_edit.is_none() {
+                    if tags::can_edit(&self.info_path) && self.skin.r(draw::INFO_EDIT).contains(x, y) {
+                        self.begin_tag_edit();
+                    } else {
+                        let _ = w.window.drag_window();
+                    }
+                } else if let Some(k) = (0..6).find(|k| self.skin.r(draw::info_field(*k)).contains(x, y)) {
+                    if let Some(ed) = self.tag_edit.as_mut() {
+                        ed.focus = k;
+                    }
                 } else {
-                    let _ = w.window.drag_window();
+                    let hit = draw::INFO_BUTTONS
+                        .iter()
+                        .position(|(r, _)| self.skin.r(*r).contains(x, y));
+                    match hit {
+                        Some(0) => self.save_tags(),
+                        Some(1) => self.cancel_tag_edit(),
+                        Some(2) => self.pick_cover(),
+                        Some(3) => {
+                            self.info_cover = None;
+                            if let Some(ed) = self.tag_edit.as_mut() {
+                                ed.cover = tags::Cover::Remove;
+                                ed.note = "Picture removed - saved with SAVE".into();
+                            }
+                        }
+                        _ => {
+                            let _ = w.window.drag_window();
+                        }
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
+                if self.tag_edit.is_some() {
+                    self.tag_key(&event);
+                } else if matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
                     self.info_win = None;
+                } else if matches!(event.logical_key, Key::Named(NamedKey::F2)) {
+                    self.begin_tag_edit();
                 }
             }
             _ => {}
+        }
+        if let Some(w) = &self.info_win {
+            w.window.request_redraw();
         }
     }
 
@@ -967,7 +1185,7 @@ impl App {
 
     fn set_visible(&mut self, i: usize, on: bool) {
         self.wins[i].visible = on;
-        self.wins[i].window.set_visible(on);
+        self.wins[i].window.set_visible(on && !self.in_tray);
         self.mark_all();
     }
 
@@ -1576,7 +1794,7 @@ impl App {
                     .unwrap_or(0);
                 self.set_scale(SCALES[(cur + 1) % SCALES.len()]);
             }
-            Hit::Close if i == MAIN => self.quit(el),
+            Hit::Close if i == MAIN => self.close_player(el),
             Hit::Close => self.set_visible(i, false),
             Hit::Prev => self.st.prev(),
             Hit::Play => {
@@ -1884,10 +2102,15 @@ impl App {
             MenuItem::Item(58, "Create skin template..."),
             MenuItem::Item(59, "Open skins folder"),
         ]);
-        let update_label = self
-            .update
-            .as_ref()
-            .map(|v| format!("Download SnazzAMP {v} (new version)..."));
+        let update_label = self.update.as_ref().map(|u| {
+            if self.fetch_rx.is_some() {
+                format!("Fetching SnazzAMP {}...", u.version)
+            } else if self.can_self_update() {
+                format!("Update to SnazzAMP {} now", u.version)
+            } else {
+                format!("Download SnazzAMP {} (new version)...", u.version)
+            }
+        });
         let mut items = Vec::new();
         if let Some(l) = &update_label {
             items.extend([MenuItem::Item(17, l), MenuItem::Sep]);
@@ -1916,6 +2139,8 @@ impl App {
             MenuItem::Check(5, "Always on top", self.st.on_top),
             MenuItem::Check(6, "Show time remaining", self.st.show_remaining),
             MenuItem::Sep,
+            MenuItem::Check(100, "Tray icon", self.tray),
+            MenuItem::Check(101, "Close button hides to tray", self.close_to_tray),
             MenuItem::Check(18, "Check for updates at start", self.check_updates),
             MenuItem::Item(8, "About SnazzAMP..."),
             MenuItem::Item(9, "Exit"),
@@ -1950,10 +2175,15 @@ impl App {
             12 => self.start_find(),
             13 => self.toggle_mini(),
             14 => self.open_info_selected(el),
-            17 => {
-                let _ = std::process::Command::new("explorer").arg(net::RELEASES_URL).spawn();
-            }
+            17 => self.start_update(),
             18 => self.check_updates = !self.check_updates,
+            100 => {
+                self.tray = !self.tray;
+                if let Some(sh) = self.shell.as_mut() {
+                    sh.set_tray(self.tray);
+                }
+            }
+            101 => self.close_to_tray = !self.close_to_tray,
             58 => self.create_skin_template(),
             59 => {
                 if let Some(dir) = Self::my_skins_dir() {
@@ -2059,6 +2289,157 @@ impl App {
         self.mark_all();
     }
 
+    /// An installed copy can fetch and run the new installer itself; a
+    /// portable copy, or a release without a checked installer, gets the page.
+    fn can_self_update(&self) -> bool {
+        let installed = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+            .is_some_and(|d| d.join("uninstall.exe").exists() && !d.join("portable.txt").exists());
+        installed && self.update.as_ref().is_some_and(|u| u.setup.is_some())
+    }
+
+    fn start_update(&mut self) {
+        if self.fetch_rx.is_some() {
+            return;
+        }
+        let Some(u) = self.update.clone() else { return };
+        if !self.can_self_update() {
+            let _ = std::process::Command::new("explorer").arg(net::RELEASES_URL).spawn();
+            return;
+        }
+        let dir = std::env::temp_dir().join("SnazzAMP-update");
+        self.st.message = Some(format!("Fetching SnazzAMP {}...", u.version));
+        self.fetch_rx = Some(net::fetch_update(&u, dir));
+        self.mark(MAIN);
+    }
+
+    /// Follows the installer on its way here; when it has arrived and its
+    /// checksum is right, it is started and this player closes to make room.
+    fn tick_fetch(&mut self, el: &ActiveEventLoop) {
+        let mut last = None;
+        while let Some(f) = self.fetch_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            last = Some(f);
+        }
+        let version = self.update.as_ref().map(|u| u.version.clone()).unwrap_or_default();
+        match last {
+            None => {}
+            Some(net::Fetch::Progress(p)) => {
+                self.st.message = Some(format!("Fetching SnazzAMP {version}: {p} %"));
+                self.mark(MAIN);
+            }
+            Some(net::Fetch::Failed(e)) => {
+                self.fetch_rx = None;
+                self.fetch_log = Some(format!("failed: {e}"));
+                self.st.message = Some(format!("Update failed: {e}"));
+                self.mark(MAIN);
+            }
+            Some(net::Fetch::Done(path)) => {
+                self.fetch_rx = None;
+                if self.opts.update_fetch.is_some() {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    self.fetch_log = Some(format!("checked: {} ({size} bytes)", path.display()));
+                    return;
+                }
+                match std::process::Command::new(&path).arg("--update").spawn() {
+                    Ok(_) => self.quit(el),
+                    Err(e) => {
+                        self.st.message = Some(format!("Update failed: {e}"));
+                        self.mark(MAIN);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The close button: ends the player, or hides it into the tray.
+    fn close_player(&mut self, el: &ActiveEventLoop) {
+        if self.close_to_tray && self.tray && self.shell.is_some() {
+            self.set_in_tray(true);
+        } else {
+            self.quit(el);
+        }
+    }
+
+    /// Hides every window (the music goes on), or brings them back.
+    fn set_in_tray(&mut self, hide: bool) {
+        self.in_tray = hide;
+        if hide {
+            self.about = None;
+            self.info_win = None;
+        }
+        for w in &self.wins {
+            w.window.set_visible(!hide && w.visible);
+        }
+        if !hide {
+            let w = &self.wins[MAIN].window;
+            w.set_minimized(false);
+            w.focus_window();
+            self.mark_all();
+        }
+    }
+
+    /// Clicks on the tray icon and on the taskbar buttons.
+    fn tick_shell(&mut self, el: &ActiveEventLoop) {
+        let Some(sh) = self.shell.as_mut() else { return };
+        let events = sh.poll();
+        let tray_hwnd = sh.hwnd;
+        sh.set_tip(&draw::title_plain(&self.st));
+        sh.show_buttons(self.st.play == Play::Playing);
+        for e in events {
+            match e {
+                shell::ShellEvent::TrayClick => {
+                    let hide = !self.in_tray;
+                    self.set_in_tray(hide);
+                }
+                shell::ShellEvent::TrayMenu => self.tray_menu(el, tray_hwnd),
+                shell::ShellEvent::Prev => self.st.prev(),
+                shell::ShellEvent::Next => self.st.next(true),
+                shell::ShellEvent::PlayPause => self.play_pause(),
+                shell::ShellEvent::Renew => {
+                    if let Some(sh) = self.shell.as_mut() {
+                        sh.renew();
+                    }
+                }
+            }
+            self.mark_all();
+        }
+    }
+
+    fn play_pause(&mut self) {
+        if self.st.play == Play::Playing {
+            self.st.pause();
+        } else {
+            self.st.play();
+        }
+    }
+
+    fn tray_menu(&mut self, el: &ActiveEventLoop, hwnd: isize) {
+        let playing = self.st.play == Play::Playing;
+        let items = [
+            MenuItem::Item(1, if self.in_tray { "Show SnazzAMP" } else { "Hide SnazzAMP" }),
+            MenuItem::Sep,
+            MenuItem::Item(2, "Previous"),
+            MenuItem::Item(3, if playing { "Pause" } else { "Play" }),
+            MenuItem::Item(4, "Next"),
+            MenuItem::Item(5, "Stop"),
+            MenuItem::Sep,
+            MenuItem::Item(9, "Exit"),
+        ];
+        match win::popup_menu(hwnd, &items) {
+            1 => {
+                let hide = !self.in_tray;
+                self.set_in_tray(hide);
+            }
+            2 => self.st.prev(),
+            3 => self.play_pause(),
+            4 => self.st.next(true),
+            5 => self.st.stop(),
+            9 => self.quit(el),
+            _ => {}
+        }
+    }
+
     fn quit(&mut self, el: &ActiveEventLoop) {
         if self.opts.snapshot.is_none() {
             let mut cfg = self.cfg.clone();
@@ -2077,12 +2458,15 @@ impl App {
             cfg.mini = self.mini;
             cfg.skin = self.skin_name.clone();
             cfg.check_updates = self.check_updates;
+            cfg.tray = self.tray;
+            cfg.close_to_tray = self.close_to_tray;
             self.st.to_config(&mut cfg);
             cfg.save();
         }
         self.about = None;
         self.info_win = None;
         self.full = None;
+        self.shell = None;
         self.st.stop();
         el.exit();
     }
@@ -2101,13 +2485,23 @@ impl App {
         if self.ticks.is_multiple_of(6) {
             self.tick_inbox();
         }
-        if let Some(v) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(u) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.update_rx = None;
-            self.st.message = Some(format!("SnazzAMP {v} is available - see the menu to download it"));
-            self.update = Some(v);
+            self.st.message = Some(format!("SnazzAMP {} is available - right-click to update", u.version));
+            self.update = Some(u);
             self.mark(MAIN);
+            if let Some(dir) = self.opts.update_fetch.clone() {
+                self.fetch_rx = self.update.as_ref().map(|u| net::fetch_update(u, dir));
+            }
         }
+        self.tick_fetch(el);
         self.tick_media();
+        if self.tag_edit.is_some() && self.ticks.is_multiple_of(7) {
+            if let Some(w) = &self.info_win {
+                w.window.request_redraw();
+            }
+        }
+        self.tick_shell(el);
         if self.opts.record.is_some()
             && !self.record_done
             && self.st.live.is_some()
@@ -2362,6 +2756,27 @@ impl App {
                 save_png(&w.canvas, &dir.join("about.png"))
             );
         }
+        if self.opts.tag_test && self.info_win.is_some() {
+            let before = self.st.engine.position();
+            self.begin_tag_edit();
+            if let Some(ed) = self.tag_edit.as_mut() {
+                ed.fields[0] = "Edited Title".into();
+                ed.fields[3] = "1999".into();
+                if let Some((_, png)) = skin::PIECES.iter().find(|p| p.0 == "icon") {
+                    ed.cover = tags::Cover::Set(png.to_vec());
+                }
+            }
+            self.save_tags();
+            log += &format!(
+                "tags: {:?} edit still open {} cover {} play {:?} position {before:.1} -> {:.1}\n",
+                self.st.message,
+                self.tag_edit.is_some(),
+                self.info_cover.is_some(),
+                self.st.play,
+                self.st.engine.position()
+            );
+            self.begin_tag_edit();
+        }
         self.redraw_info();
         if let Some(w) = &self.info_win {
             let ok = save_png(&w.canvas, &dir.join("info.png"));
@@ -2389,7 +2804,18 @@ impl App {
             );
         }
         log += &format!("media controls: {}\n", self.smtc.is_some());
+        if self.opts.shell_test {
+            self.set_in_tray(true);
+            let hidden = self.wins.iter().all(|w| w.window.is_visible() == Some(false));
+            self.set_in_tray(false);
+            let back = self.wins.iter().all(|w| w.window.is_visible() == Some(w.visible));
+            log += &format!(
+                "shell: {} hidden in tray {hidden}, back {back}\n",
+                self.shell.as_ref().map(|s| s.report.clone()).unwrap_or_default()
+            );
+        }
         log += &format!("update: {:?}\n", self.update);
+        log += &format!("update fetch: {:?}\n", self.fetch_log);
         log += &format!(
             "play {:?} current {:?} position {:.2} duration {:?} info {:?}\nlist {} message {:?}\nbars {:?}\n",
             self.st.play,
@@ -2413,6 +2839,14 @@ impl ApplicationHandler for App {
         }
         self.create_windows(el);
         self.smtc = smtc::Smtc::new(self.wins[MAIN].hwnd);
+        // not in test runs, unless a test asks for it
+        if self.opts.snapshot.is_none() || self.opts.shell_test {
+            let mut sh = shell::Shell::new(self.wins[MAIN].hwnd);
+            sh.set_tip("SnazzAMP");
+            sh.set_tray(self.tray);
+            sh.show_buttons(false);
+            self.shell = Some(sh);
+        }
         if !self.opts.paths.is_empty() && !self.opts.enqueue {
             let paths = self.opts.paths.clone();
             self.replace_and_play(&paths);
@@ -2471,7 +2905,7 @@ impl ApplicationHandler for App {
             return;
         };
         match event {
-            WindowEvent::CloseRequested if i == MAIN => self.quit(el),
+            WindowEvent::CloseRequested if i == MAIN => self.close_player(el),
             WindowEvent::CloseRequested => self.set_visible(i, false),
             WindowEvent::RedrawRequested => self.redraw(i),
             WindowEvent::Moved(p) => {
@@ -2592,6 +3026,9 @@ fn parse_args() -> Opts {
         skin: None,
         template: None,
         update_test: None,
+        update_fetch: None,
+        shell_test: false,
+        tag_test: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -2610,7 +3047,10 @@ fn parse_args() -> Opts {
             "--radio-play" => o.radio_play = true,
             "--mini" => o.mini = true,
             "--enqueue" => o.enqueue = true,
+            "--shell-test" => o.shell_test = true,
+            "--tag-test" => o.tag_test = true,
             "--update-test" => o.update_test = args.next(),
+            "--update-fetch" => o.update_fetch = args.next().map(PathBuf::from),
             "--single" => o.single = true,
             "--skin" => o.skin = args.next().map(PathBuf::from),
             "--template" => o.template = args.next().map(PathBuf::from),
@@ -2657,6 +3097,16 @@ proportions.  PNG only.
   icon.png    the logo shown in the About window.
   rb_*.png    the buttons of the radio window and the RADIO button of the
               player (off and on), with a transparent background.
+
+Colours
+-------
+colors.json holds the colours of everything the program draws itself, as
+#rrggbb in quotes.  Delete a line (or the file) to keep the built-in colour.
+  text      clock, title, list rows       label     kbps, kHz, small labels
+  current   the row that plays            selected  background of a marked row
+  frame     frame of clock and title in mini mode
+  vis_low, vis_mid, vis_high, vis_peak    visualizer: floor, middle, top, caps
+  eq_low, eq_high                         equalizer curve: at 0 dB, at +-12 dB
 
 What the program does itself
 ----------------------------
@@ -2741,6 +3191,7 @@ fn main() {
         }
     };
     let check_updates = cfg.check_updates;
+    let (tray, close_to_tray) = (cfg.tray, cfg.close_to_tray);
     // never in test runs, unless a test asks for it
     let update_rx = match (&opts.update_test, opts.snapshot.is_some()) {
         (Some(v), _) => Some(net::check_update(v.clone())),
@@ -2755,6 +3206,7 @@ fn main() {
         },
     };
     let skin = Skin::new(cfg.scale, skin_dir.as_deref());
+    skin::use_colors(skin_dir.as_deref());
     let (lo, hi) = pl_limits(&skin);
     if cfg.pl_h == skin::PL_H {
         // the default of older versions
@@ -2804,8 +3256,14 @@ fn main() {
         info_rows: Vec::new(),
         info_cover: None,
         info_cursor: (0, 0),
+        info_path: PathBuf::new(),
+        tag_edit: None,
         full_cover: None,
         smtc: None,
+        shell: None,
+        tray,
+        close_to_tray,
+        in_tray: false,
         record_done: false,
         instance,
         last_open: None,
@@ -2814,6 +3272,8 @@ fn main() {
         check_updates,
         update_rx,
         update: None,
+        fetch_rx: None,
+        fetch_log: None,
     };
     app.mini = app.cfg.mini;
     let _ = event_loop.run_app(&mut app);

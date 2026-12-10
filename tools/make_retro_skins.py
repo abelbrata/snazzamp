@@ -19,6 +19,7 @@ program sets, which every theme keeps:
   - column 390 of the player's title bar and column 356 of the radio's hold
     nothing but lines that run across (the program repeats those columns).
 """
+import json
 import math
 import os
 import random
@@ -133,6 +134,20 @@ GREEN = (40, 240, 84)
 # ============================================================== Retro Hi-Fi
 class HiFi:
     name = "Retro Hi-Fi"
+    # colours of what the program draws itself (colors.json)
+    colors = {
+        "text": "#ffb84a",
+        "label": "#c8ccd4",
+        "current": "#ffffff",
+        "selected": "#5a3a10",
+        "frame": "#8a8478",
+        "vis_low": "#ffb84a",
+        "vis_mid": "#ffd27a",
+        "vis_high": "#ff5a3a",
+        "vis_peak": "#fff0d0",
+        "eq_low": "#ffb84a",
+        "eq_high": "#ff5a3a",
+    }
     INK = (30, 28, 25)
     GLASS = (5, 6, 8)
     EDGE = (74, 70, 64)
@@ -362,6 +377,20 @@ class HiFi:
 # ================================================================= Cassette
 class Cassette:
     name = "Cassette"
+    # colours of what the program draws itself (colors.json)
+    colors = {
+        "text": "#f4ead0",
+        "label": "#d8c8a0",
+        "current": "#ff9a3a",
+        "selected": "#7a3408",
+        "frame": "#b0a078",
+        "vis_low": "#f4ead0",
+        "vis_mid": "#ffb060",
+        "vis_high": "#ff6a1a",
+        "vis_peak": "#ffffff",
+        "eq_low": "#f4ead0",
+        "eq_high": "#ff6a1a",
+    }
     BODY = (25, 25, 27)
     INK = (34, 28, 22)
     CREAM = (238, 228, 204)
@@ -588,6 +617,20 @@ class Cassette:
 # ================================================================= Terminal
 class Terminal:
     name = "Terminal"
+    # colours of what the program draws itself (colors.json)
+    colors = {
+        "text": "#33ff66",
+        "label": "#2fbf4f",
+        "current": "#d8ffd8",
+        "selected": "#0c4a1c",
+        "frame": "#1e8f3c",
+        "vis_low": "#0a7a22",
+        "vis_mid": "#22cc44",
+        "vis_high": "#b6ffb6",
+        "vis_peak": "#d8ffd8",
+        "eq_low": "#22cc44",
+        "eq_high": "#b6ffb6",
+    }
     leds = []
     BG = (1, 7, 2)
     G = (0, 232, 0)
@@ -776,6 +819,20 @@ class Block:
     """A world of blocks: stone, dirt with grass, planks, chunky pixels."""
 
     name = "Block World"
+    # colours of what the program draws itself (colors.json)
+    colors = {
+        "text": "#fcfcfc",
+        "label": "#c6c6c6",
+        "current": "#ffff55",
+        "selected": "#3c6a24",
+        "frame": "#555555",
+        "vis_low": "#5aa83c",
+        "vis_mid": "#ffd83d",
+        "vis_high": "#e84a3a",
+        "vis_peak": "#ffffff",
+        "eq_low": "#7ec44c",
+        "eq_high": "#ffd83d",
+    }
     P = 3
     WHITE = (252, 252, 252)
     SHADOW = (40, 40, 40)
@@ -1101,6 +1158,20 @@ class Vice:
     """Poster art of a hot city at dusk: sunset bands, palms, slanted keys, thick ink."""
 
     name = "Vice Sunset"
+    # colours of what the program draws itself (colors.json)
+    colors = {
+        "text": "#ff8ad8",
+        "label": "#ffc890",
+        "current": "#ffffff",
+        "selected": "#5a1a70",
+        "frame": "#28e0d6",
+        "vis_low": "#ff40a0",
+        "vis_mid": "#ff9628",
+        "vis_high": "#ffec6e",
+        "vis_peak": "#28e0d6",
+        "eq_low": "#28e0d6",
+        "eq_high": "#ff4096",
+    }
     BASE = (20, 12, 38)
     PINK = (255, 64, 150)
     ORANGE = (255, 150, 40)
@@ -1443,6 +1514,9 @@ def build(T):
     out = f"skins/{T.name}"
     os.makedirs(out, exist_ok=True)
     save = lambda im, name: im.save(f"{out}/{name}.png", optimize=True)
+    with open(f"{out}/colors.json", "w", newline="\n") as f:
+        json.dump(T.colors, f, indent=2)
+        f.write("\n")
     save(make_main(T), "main")
     save(make_eq(T), "eq")
     save(make_pl(T), "pl")

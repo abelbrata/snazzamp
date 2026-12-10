@@ -4,6 +4,128 @@ use std::path::{Path, PathBuf};
 
 use crate::gfx::{decode, to_image, to_sprite, Image, Rect, Sprite};
 
+/// The colours of everything the program draws itself.  A skin changes them
+/// with a `colors.json` in its folder; a colour it leaves out stays as it is here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Colors {
+    /// clock, title, list rows
+    pub text: u32,
+    /// "kbps", "kHz" and other small labels
+    pub label: u32,
+    /// the row that plays
+    pub current: u32,
+    /// background of a selected row
+    pub selected: u32,
+    /// frame of the clock and title in mini mode
+    pub frame: u32,
+    /// visualizer: floor, middle, top, and the falling caps
+    pub vis_low: u32,
+    pub vis_mid: u32,
+    pub vis_high: u32,
+    pub vis_peak: u32,
+    /// equalizer curve: near 0 dB and at +-12 dB
+    pub eq_low: u32,
+    pub eq_high: u32,
+}
+
+const fn col(r: u32, g: u32, b: u32) -> u32 {
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
+impl Colors {
+    pub const DEFAULT: Colors = Colors {
+        text: col(0, 228, 0),
+        label: col(196, 198, 226),
+        current: col(255, 255, 255),
+        selected: col(18, 34, 150),
+        frame: col(126, 128, 178),
+        vis_low: col(20, 200, 20),
+        vis_mid: col(220, 230, 30),
+        vis_high: col(240, 60, 30),
+        vis_peak: col(214, 220, 236),
+        eq_low: col(60, 230, 70),
+        eq_high: col(255, 90, 40),
+    };
+
+    /// The names in `colors.json`, in the order of the fields.
+    pub const NAMES: [&'static str; 11] = [
+        "text", "label", "current", "selected", "frame", "vis_low", "vis_mid", "vis_high", "vis_peak", "eq_low",
+        "eq_high",
+    ];
+
+    fn slots(&mut self) -> [&mut u32; 11] {
+        [
+            &mut self.text,
+            &mut self.label,
+            &mut self.current,
+            &mut self.selected,
+            &mut self.frame,
+            &mut self.vis_low,
+            &mut self.vis_mid,
+            &mut self.vis_high,
+            &mut self.vis_peak,
+            &mut self.eq_low,
+            &mut self.eq_high,
+        ]
+    }
+
+    /// From the text of a `colors.json`: `{"text": "#00e400", ...}`.  What is
+    /// missing or not a colour keeps its default.
+    pub fn parse(json: &str) -> Colors {
+        let mut c = Colors::DEFAULT;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return c;
+        };
+        for (name, slot) in Colors::NAMES.iter().zip(c.slots()) {
+            if let Some(rgb) = v[*name].as_str().and_then(hex_color) {
+                *slot = rgb;
+            }
+        }
+        c
+    }
+
+    /// The same as text for a `colors.json`.
+    pub fn to_json(mut self) -> String {
+        let rows: Vec<String> = Colors::NAMES
+            .iter()
+            .zip(self.slots())
+            .map(|(n, v)| format!("  \"{n}\": \"#{:06x}\"", *v & 0xff_ffff))
+            .collect();
+        format!("{{\n{}\n}}\n", rows.join(",\n"))
+    }
+
+    /// This colour, darker: 1.0 leaves it, 0.5 halves it.
+    pub fn dim(color: u32, f: f32) -> u32 {
+        let ch = |sh: u32| ((((color >> sh) & 255) as f32 * f) as u32).min(255);
+        col(ch(16), ch(8), ch(0))
+    }
+}
+
+/// "#rrggbb" or "rrggbb".
+fn hex_color(s: &str) -> Option<u32> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok().map(|v| 0xff00_0000 | v)
+}
+
+static COLORS: std::sync::Mutex<Colors> = std::sync::Mutex::new(Colors::DEFAULT);
+
+/// The colours in use now.
+pub fn colors() -> Colors {
+    *COLORS.lock().unwrap()
+}
+
+/// Takes the colours of the skin in `dir` (or the built-in ones) into use.
+pub fn use_colors(dir: Option<&Path>) {
+    let c = dir
+        .and_then(|d| std::fs::read_to_string(d.join("colors.json")).ok())
+        .map(|t| Colors::parse(&t))
+        .unwrap_or(Colors::DEFAULT);
+    *COLORS.lock().unwrap() = c;
+}
+
 pub const W: i32 = 998;
 pub const MAIN_H: i32 = 421;
 pub const EQ_H: i32 = 421;
@@ -258,4 +380,20 @@ pub fn icon_rgba() -> (Vec<u8>, u32, u32) {
     let img = decode(include_bytes!("../assets/skin/icon.png"));
     let (w, h) = (img.width(), img.height());
     (img.into_raw(), w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Colors;
+
+    #[test]
+    fn skin_colours_read_and_write() {
+        let c = Colors::parse(r##"{"text": "#ff8000", "label": "nonsense", "selected": "102030"}"##);
+        assert_eq!(c.text, 0xffff8000);
+        assert_eq!(c.selected, 0xff102030);
+        assert_eq!(c.label, Colors::DEFAULT.label);
+        assert_eq!(Colors::parse(&c.to_json()), c);
+        assert_eq!(Colors::parse("not json"), Colors::DEFAULT);
+        assert_eq!(Colors::dim(0xff64c800, 0.5), 0xff326400);
+    }
 }

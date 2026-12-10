@@ -12,11 +12,26 @@ script only decides how things look.  Rules it has to keep:
     plain (the program repeats them), and the ground is one flat colour.
 """
 import math
+import json
 import os
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 OUT = "skins/Neon Grid"
+# colours of what the program draws itself (colors.json)
+COLORS = {
+    "text": "#35e8ff",
+    "label": "#9fb4d8",
+    "current": "#ffffff",
+    "selected": "#5a1466",
+    "frame": "#22d4ee",
+    "vis_low": "#18c8ff",
+    "vis_mid": "#7a6bff",
+    "vis_high": "#ff3cc8",
+    "vis_peak": "#e8f6ff",
+    "eq_low": "#35e8ff",
+    "eq_high": "#ff3cc8",
+}
 SS = 3  # drawn three times as large, then scaled down, for smooth edges
 W = 998
 
@@ -513,6 +528,9 @@ def make_icon():
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    with open(f"{OUT}/colors.json", "w", newline="\n") as f:
+        json.dump(COLORS, f, indent=2)
+        f.write("\n")
     make_main().save(f"{OUT}/main.png", optimize=True)
     make_eq().save(f"{OUT}/eq.png", optimize=True)
     make_pl().save(f"{OUT}/pl.png", optimize=True)

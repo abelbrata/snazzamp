@@ -1,0 +1,13 @@
+{
+  "text": "#35e8ff",
+  "label": "#9fb4d8",
+  "current": "#ffffff",
+  "selected": "#5a1466",
+  "frame": "#22d4ee",
+  "vis_low": "#18c8ff",
+  "vis_mid": "#7a6bff",
+  "vis_high": "#ff3cc8",
+  "vis_peak": "#e8f6ff",
+  "eq_low": "#35e8ff",
+  "eq_high": "#ff3cc8"
+}

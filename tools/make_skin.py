@@ -7,6 +7,7 @@ becomes dark carbon grey, the gold lines and the logo become red.  Green
 stays green, because the program finds the lamps of the toggle buttons by
 their green.
 """
+import json
 import os
 
 import numpy as np
@@ -14,6 +15,20 @@ from PIL import Image
 
 SRC = "assets/skin"
 OUT = "skins/Carbon Red"
+# colours of what the program draws itself (colors.json)
+COLORS = {
+    "text": "#ff5a48",
+    "label": "#c8c8c8",
+    "current": "#ffffff",
+    "selected": "#5a1010",
+    "frame": "#8a8a8a",
+    "vis_low": "#7a1410",
+    "vis_mid": "#ff3a2a",
+    "vis_high": "#ffd0c0",
+    "vis_peak": "#ffffff",
+    "eq_low": "#ff5a48",
+    "eq_high": "#ffd0c0",
+}
 PANELS = {"main", "eq", "pl", "radio"}
 
 
@@ -50,6 +65,9 @@ def recolor(img, panel):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    with open(f"{OUT}/colors.json", "w", newline="\n") as f:
+        json.dump(COLORS, f, indent=2)
+        f.write("\n")
     for f in sorted(os.listdir(SRC)):
         if not f.endswith(".png"):
             continue

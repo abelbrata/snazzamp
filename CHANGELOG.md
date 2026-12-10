@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- Update from inside the player: the menu entry fetches the new installer,
+  checks its SHA-256 against the release, installs it and starts the new
+  version. Portable copies still get the release page.
+- Tray icon: click to hide or show the player, right-click for Play, Next
+  and Exit; "Close button hides to tray" keeps the music going.
+- Previous, Play / Pause and Next buttons in the taskbar preview.
+- Tag editor in the track info window (`EDIT` or `F2`): title, artist, album,
+  year, genre, track number and cover picture.
+- Skins can set the colours of text, selection, visualizer and equalizer
+  curve with a `colors.json`; all seven extra skins now have their own.
+
 ## 0.3.0
 
 - Internet radio: a fourth window to find stations (name, country, genre,

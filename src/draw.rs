@@ -9,8 +9,14 @@ pub const EQ: usize = 1;
 pub const PL: usize = 2;
 pub const RD: usize = 3;
 
-const GREEN: u32 = rgb(0, 228, 0);
-const LABEL: u32 = rgb(196, 198, 226);
+/// The colours of the skin in use.
+fn pal() -> Colors {
+    colors()
+}
+
+fn parts(c: u32) -> (f32, f32, f32) {
+    (((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32)
+}
 
 /// Slider maths: `t` 0..1 to a handle centre between lo..hi, and back.
 pub fn slider_pos(lo: i32, hi: i32, half: i32, t: f32) -> i32 {
@@ -104,7 +110,7 @@ fn title_text(st: &State) -> String {
     title_plain(st)
 }
 
-fn title_plain(st: &State) -> String {
+pub fn title_plain(st: &State) -> String {
     if let Some(m) = &st.message {
         m.clone()
     } else if let Some(e) = &st.station {
@@ -128,12 +134,12 @@ fn title_plain(st: &State) -> String {
 fn marquee(c: &mut Canvas, fonts: &mut Fonts, text: &str, px: f32, x0: f32, room: f32, cy: i32, shift: f32) {
     let width = fonts.width(false, text, px);
     if width <= room {
-        text_mid(fonts, c, false, text, px, x0, cy, GREEN);
+        text_mid(fonts, c, false, text, px, x0, cy, pal().text);
     } else {
         let long = format!("{text}   ***   ");
         let lw = fonts.width(false, &long, px);
-        let end = text_mid(fonts, c, false, &long, px, x0 - shift % lw, cy, GREEN);
-        text_mid(fonts, c, false, &long, px, end, cy, GREEN);
+        let end = text_mid(fonts, c, false, &long, px, x0 - shift % lw, cy, pal().text);
+        text_mid(fonts, c, false, &long, px, end, cy, pal().text);
     }
 }
 
@@ -152,10 +158,7 @@ fn draw_mini(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, pressed
     }
     let b = s(2).max(1);
     for r in [skin.r(MINI_CLOCK), skin.r(MINI_TITLE)] {
-        c.fill(
-            Rect::new(r.x - b, r.y - b, r.w + 2 * b, r.h + 2 * b),
-            rgb(126, 128, 178),
-        );
+        c.fill(Rect::new(r.x - b, r.y - b, r.w + 2 * b, r.h + 2 * b), pal().frame);
         c.fill(Rect::new(r.x - b, r.y - b, r.w + b, r.h + b), rgb(10, 10, 18));
         c.fill(r, rgb(0, 0, 0));
     }
@@ -185,7 +188,7 @@ fn draw_mini(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, pressed
             px,
             clock.right() as f32 - w - s(6) as f32,
             clock.cy(),
-            GREEN,
+            pal().text,
         );
     }
     let tb = skin.r(MINI_TITLE);
@@ -396,14 +399,16 @@ fn led_off(c: &mut Canvas, r: Rect) {
 
 /// "mono"/"stereo" words: grey when off, green when on.
 fn word_light(c: &mut Canvas, r: Rect, on: bool) {
+    let (tr, tg, tb) = parts(pal().text);
     c.map(r, |p| {
         let (rr, g, b) = (((p >> 16) & 255) as i32, ((p >> 8) & 255) as i32, (p & 255) as i32);
         let green = g > rr + 30 && g > b + 30;
         if on && !green {
             let lum = (rr + g + b) / 3;
             let t = ((lum - 78) as f32 / 70.0).clamp(0.0, 1.0);
-            let mixc = |from: i32, to: f32| (from as f32 + (to - from as f32) * t) as u8;
-            rgb(mixc(rr, 0.0), mixc(g, (lum as f32 * 1.5).min(245.0)), mixc(b, 0.0))
+            let mixc = |from: i32, to: f32| (from as f32 + (to - from as f32) * t).clamp(0.0, 255.0) as u8;
+            let k = (lum as f32 * 1.5).min(245.0) / 228.0;
+            rgb(mixc(rr, tr * k), mixc(g, tg * k), mixc(b, tb * k))
         } else if !on && green {
             let v = (g as f32 * 0.72) as i32;
             rgb((v * 9 / 10) as u8, (v * 9 / 10) as u8, v.min(255) as u8)
@@ -495,14 +500,17 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
         Play::Playing => {
             for row in 0..isz {
                 let half = (isz / 2 - (row - isz / 2).abs()).max(0);
-                c.fill(Rect::new(ix, iy + row, half * 2 * 9 / 10 + 1, 1), GREEN);
+                c.fill(Rect::new(ix, iy + row, half * 2 * 9 / 10 + 1, 1), pal().text);
             }
         }
         Play::Paused => {
-            c.fill(Rect::new(ix, iy, isz / 3, isz), GREEN);
-            c.fill(Rect::new(ix + isz * 5 / 9, iy, isz / 3, isz), GREEN);
+            c.fill(Rect::new(ix, iy, isz / 3, isz), pal().text);
+            c.fill(Rect::new(ix + isz * 5 / 9, iy, isz / 3, isz), pal().text);
         }
-        Play::Stopped => c.fill(Rect::new(ix, iy + s(3), isz - s(6), isz - s(6)), rgb(0, 120, 0)),
+        Play::Stopped => c.fill(
+            Rect::new(ix, iy + s(3), isz - s(6), isz - s(6)),
+            Colors::dim(pal().text, 0.53),
+        ),
     }
     if loaded {
         let blink_off = st.play == Play::Paused
@@ -519,21 +527,21 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
             let y = s(91);
             let mut x = s(if m >= 100 { 106 } else { 134 });
             if st.show_remaining && dur.is_some() {
-                c.fill(Rect::new(x - dw + s(4), y + (dh - dt) / 2, dw - s(10), dt), GREEN);
+                c.fill(Rect::new(x - dw + s(4), y + (dh - dt) / 2, dw - s(10), dt), pal().text);
             }
             let mut digits = vec![(m / 10 % 10) as u8, (m % 10) as u8];
             if m >= 100 {
                 digits.insert(0, (m / 100) as u8);
             }
             for d in digits {
-                seg_digit(c, x, y, dw, dh, dt, d, GREEN);
+                seg_digit(c, x, y, dw, dh, dt, d, pal().text);
                 x += dw + gap;
             }
-            c.fill(Rect::new(x, y + dh / 4, dt, dt), GREEN);
-            c.fill(Rect::new(x, y + dh * 3 / 4 - dt, dt, dt), GREEN);
+            c.fill(Rect::new(x, y + dh / 4, dt, dt), pal().text);
+            c.fill(Rect::new(x, y + dh * 3 / 4 - dt, dt, dt), pal().text);
             x += dt + gap;
             for d in [(sec / 10) as u8, (sec % 10) as u8] {
-                seg_digit(c, x, y, dw, dh, dt, d, GREEN);
+                seg_digit(c, x, y, dw, dh, dt, d, pal().text);
                 x += dw + gap;
             }
         }
@@ -584,15 +592,15 @@ pub fn draw_main(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, vis
                     small,
                     r.right() as f32 - w - s(5) as f32,
                     r.cy(),
-                    GREEN,
+                    pal().text,
                 );
                 c.reset_clip();
             }
         }
     }
     let ly = skin.r(M_KBPS).cy();
-    text_mid(fonts, c, true, "kbps", small, s(468) as f32, ly, LABEL);
-    text_mid(fonts, c, true, "kHz", small, s(617) as f32, ly, LABEL);
+    text_mid(fonts, c, true, "kbps", small, s(468) as f32, ly, pal().label);
+    text_mid(fonts, c, true, "kHz", small, s(617) as f32, ly, pal().label);
 
     // ---- volume and balance
     let (vr, br) = (skin.r(M_VOL), skin.r(M_BAL));
@@ -671,7 +679,7 @@ pub fn draw_eq(c: &mut Canvas, st: &State, skin: &Skin, pressed: Option<Hit>) {
             Some(l) => (l.min(y), l.max(y)),
             None => (y, y),
         };
-        let col = lerp_color((60.0, 230.0, 70.0), (255.0, 90.0, 40.0), db.abs() / 12.0);
+        let col = lerp_color(parts(pal().eq_low), parts(pal().eq_high), db.abs() / 12.0);
         c.fill(
             Rect::new(x, a - th / 2, 1, b - a + th),
             if st.eq.on { col } else { rgb(120, 124, 150) },
@@ -749,12 +757,12 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
             None => e.sel,
         };
         if marked {
-            c.fill(line, rgb(18, 34, 150));
+            c.fill(line, pal().selected);
         }
         let color = if st.current == Some(i) && st.station.is_none() {
-            rgb(255, 255, 255)
+            pal().current
         } else {
-            GREEN
+            pal().text
         };
         let mut dur = if net::is_url(&e.path) {
             "RADIO".to_string()
@@ -809,7 +817,7 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
         28.0 * sc,
         (info.x + s(8)) as f32,
         info.cy(),
-        GREEN,
+        pal().text,
     );
     let clock = skin.r(P_TIME).offset(0, g.off);
     c.set_clip(clock);
@@ -825,7 +833,7 @@ pub fn draw_pl(c: &mut Canvas, st: &State, skin: &Skin, fonts: &mut Fonts, press
             25.0 * sc,
             clock.right() as f32 - w - s(6) as f32,
             clock.cy(),
-            GREEN,
+            pal().text,
         );
     }
     c.reset_clip();
@@ -887,7 +895,7 @@ pub fn draw_radio(
     let x0 = (field.x + s(10)) as f32;
     if rd.query.is_empty() && !caret {
         let hint = "Station name, or a stream address (http...)";
-        text_mid(fonts, c, false, hint, px, x0, field.cy(), rgb(0, 110, 0));
+        text_mid(fonts, c, false, hint, px, x0, field.cy(), Colors::dim(pal().text, 0.48));
     }
     let width = fonts.width(false, &rd.query, px);
     let room = (field.w - s(26)) as f32;
@@ -899,12 +907,12 @@ pub fn draw_radio(
         px,
         x0 - (width - room).max(0.0),
         field.cy(),
-        GREEN,
+        pal().text,
     );
     if caret {
         c.fill(
             Rect::new(end as i32 + s(2), field.y + s(7), s(3).max(1), field.h - s(14)),
-            GREEN,
+            pal().text,
         );
     }
     c.reset_clip();
@@ -921,7 +929,7 @@ pub fn draw_radio(
         }
     );
     c.set_clip(Rect::ltrb(s(400), s(122), s(984), s(180)));
-    text_mid(fonts, c, true, &words, 26.0 * sc, s(408) as f32, fy, LABEL);
+    text_mid(fonts, c, true, &words, 26.0 * sc, s(408) as f32, fy, pal().label);
 
     // stations
     c.set_clip(g.list);
@@ -937,10 +945,10 @@ pub fn draw_radio(
             break;
         }
         if rd.sel == Some(i) {
-            c.fill(Rect::new(g.list.x, y, g.list.w, g.row_h), rgb(18, 34, 150));
+            c.fill(Rect::new(g.list.x, y, g.list.w, g.row_h), pal().selected);
         }
         let on_air = playing.as_deref() == Some(stn.url.as_str()) && st.play != Play::Stopped;
-        let color = if on_air { rgb(255, 255, 255) } else { GREEN };
+        let color = if on_air { pal().current } else { pal().text };
         let mut note = stn.country.clone();
         if !stn.codec.is_empty() {
             note += &format!("  {}", stn.codec);
@@ -967,7 +975,16 @@ pub fn draw_radio(
             color,
         );
         c.set_clip(g.list);
-        text_mid(fonts, c, false, &note, small, nx, y + g.row_h / 2, rgb(0, 150, 0));
+        text_mid(
+            fonts,
+            c,
+            false,
+            &note,
+            small,
+            nx,
+            y + g.row_h / 2,
+            Colors::dim(pal().text, 0.66),
+        );
     }
     c.reset_clip();
     let max = shown.len().saturating_sub(g.rows);
@@ -990,7 +1007,7 @@ pub fn draw_radio(
         24.0 * sc,
         (status.x + s(10)) as f32,
         status.cy(),
-        GREEN,
+        pal().text,
     );
     c.reset_clip();
     draw_pressed(c, RD, skin, pressed);
@@ -1069,10 +1086,11 @@ fn draw_fire(c: &mut Canvas, area: Rect, fire: &[u8]) {
 
 /// Green at the bottom, yellow in the middle, red at the top.
 fn vis_color(t: f32) -> u32 {
+    let p = pal();
     if t < 0.55 {
-        lerp_color((20.0, 200.0, 20.0), (220.0, 230.0, 30.0), t / 0.55)
+        lerp_color(parts(p.vis_low), parts(p.vis_mid), t / 0.55)
     } else {
-        lerp_color((220.0, 230.0, 30.0), (240.0, 60.0, 30.0), (t - 0.55) / 0.45)
+        lerp_color(parts(p.vis_mid), parts(p.vis_high), (t - 0.55) / 0.45)
     }
 }
 
@@ -1089,7 +1107,7 @@ pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f3
     }
     let h = area.h;
     let u = u.max(1);
-    let cap = rgb(214, 220, 236);
+    let cap = pal().vis_peak;
     let mirror = style == 3;
     // colour of every row: by height above the floor, or by distance from the middle
     let lut: Vec<u32> = (0..h)
@@ -1156,7 +1174,7 @@ pub fn draw_vis(c: &mut Canvas, area: Rect, style: u8, bars: &[f32], peaks: &[f3
                 let k = ((x - area.x) as usize * wave.len() / area.w as usize).min(wave.len() - 1);
                 let y = mid - ((wave[k] * 1.4).clamp(-1.0, 1.0) * amp) as i32;
                 let (a, b) = last.map_or((y, y), |l| (l.min(y), l.max(y)));
-                c.fill(Rect::new(x, a - u / 2, 1, b - a + u), GREEN);
+                c.fill(Rect::new(x, a - u / 2, 1, b - a + u), pal().text);
                 last = Some(y);
             }
         }
@@ -1198,7 +1216,7 @@ pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool, cove
     c.set_clip(Rect::ltrb(tx, 0, area.right() - cw as i32 - (px as i32), h));
     fonts.draw(c, true, &title, px, tx as f32, base, rgb(232, 234, 246));
     c.reset_clip();
-    fonts.draw(c, true, &clock, px * 0.8, area.right() as f32 - cw, base, GREEN);
+    fonts.draw(c, true, &clock, px * 0.8, area.right() as f32 - cw, base, pal().text);
     // progress line
     let line = Rect::new(area.x, base + (px * 0.55) as i32, area.w, u);
     c.fill(line, rgb(40, 42, 66));
@@ -1206,7 +1224,7 @@ pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool, cove
         if d > 0.0 {
             c.fill(
                 Rect::new(line.x, line.y, (line.w as f64 * (pos / d).clamp(0.0, 1.0)) as i32, u),
-                GREEN,
+                pal().text,
             );
         }
     }
@@ -1215,7 +1233,7 @@ pub fn draw_full(c: &mut Canvas, st: &State, fonts: &mut Fonts, hint: bool, cove
         let text = format!("{name}   -   click: next style   -   Esc: close");
         let hp = px * 0.5;
         let tw = fonts.width(false, &text, hp);
-        fonts.draw(c, false, &text, hp, (w as f32 - tw) / 2.0, h / 16, LABEL);
+        fonts.draw(c, false, &text, hp, (w as f32 - tw) / 2.0, h / 16, pal().label);
     }
 }
 
@@ -1284,7 +1302,58 @@ pub fn draw_guide(c: &mut Canvas, win: usize, skin: &Skin, fonts: &mut Fonts) {
 pub const INFO_SIZE: (i32, i32) = (980, 470);
 pub const INFO_CLOSE: Rect = Rect::ltrb(922, 8, 972, 50);
 
-pub fn draw_info(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, rows: &[(String, String)], cover: Option<&Image>) {
+/// The EDIT button in the title bar of the info window.
+pub const INFO_EDIT: Rect = Rect::ltrb(22, 10, 124, 48);
+/// SAVE, CANCEL, PICTURE..., NO PICTURE of the tag editor.
+pub const INFO_BUTTONS: [(Rect, &str); 4] = [
+    (Rect::ltrb(410, 370, 516, 410), "SAVE"),
+    (Rect::ltrb(526, 370, 654, 410), "CANCEL"),
+    (Rect::ltrb(664, 370, 804, 410), "PICTURE..."),
+    (Rect::ltrb(814, 370, 944, 410), "NO PICTURE"),
+];
+
+/// Where field `k` of the tag editor is typed.
+pub fn info_field(k: usize) -> Rect {
+    let y = 76 + k as i32 * 47;
+    Rect::ltrb(540, y, 944, y + 36)
+}
+
+/// The tag editor as it is shown.
+pub struct InfoEdit<'a> {
+    pub fields: &'a [String; 6],
+    pub focus: usize,
+    pub note: &'a str,
+}
+
+/// A grey push button with its word.
+fn word_button(c: &mut Canvas, fonts: &mut Fonts, r: Rect, word: &str, px: f32, e: i32) {
+    c.fill(r, rgb(186, 196, 208));
+    c.fill(Rect::new(r.x, r.y, r.w, e), rgb(240, 246, 250));
+    c.fill(Rect::new(r.x, r.y, e, r.h), rgb(240, 246, 250));
+    c.fill(Rect::new(r.x, r.bottom() - e, r.w, e), rgb(84, 90, 108));
+    c.fill(Rect::new(r.right() - e, r.y, e, r.h), rgb(84, 90, 108));
+    let w = fonts.width(true, word, px);
+    text_mid(
+        fonts,
+        c,
+        true,
+        word,
+        px,
+        r.cx() as f32 - w / 2.0,
+        r.cy(),
+        rgb(16, 18, 28),
+    );
+}
+
+pub fn draw_info(
+    c: &mut Canvas,
+    skin: &Skin,
+    fonts: &mut Fonts,
+    rows: &[(String, String)],
+    cover: Option<&Image>,
+    can_edit: bool,
+    edit: Option<InfoEdit>,
+) {
     c.reset_clip();
     let sc = skin.scale;
     let s = |v: i32| skin.s(v);
@@ -1308,14 +1377,23 @@ pub fn draw_info(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, rows: &[(String
     ] {
         c.fill(r, col);
     }
-    let caption = "TRACK INFO";
+    let caption = if edit.is_some() { "EDIT TAGS" } else { "TRACK INFO" };
     let cp = 34.0 * sc;
     let cw = fonts.width(true, caption, cp);
     let cx = (w as f32 - cw) / 2.0;
     text_mid(fonts, c, true, caption, cp, cx, s(29), rgb(255, 255, 255));
     let close = skin.r(INFO_CLOSE);
+    let offer = can_edit && edit.is_none();
+    let left = if offer {
+        skin.r(INFO_EDIT).right() + s(12)
+    } else {
+        s(24)
+    };
+    if offer {
+        word_button(c, fonts, skin.r(INFO_EDIT), "EDIT", 24.0 * sc, s(3).max(1));
+    }
     for (y, col) in [(22, rgb(250, 226, 150)), (32, rgb(222, 176, 84))] {
-        c.fill(Rect::ltrb(s(24), s(y), cx as i32 - s(18), s(y + 6)), col);
+        c.fill(Rect::ltrb(left, s(y), cx as i32 - s(18), s(y + 6)), col);
         c.fill(
             Rect::ltrb((cx + cw) as i32 + s(18), s(y), close.x - s(8), s(y + 6)),
             col,
@@ -1356,10 +1434,44 @@ pub fn draw_info(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, rows: &[(String
     }
     let (lx, vx) = (s(410), s(566));
     let px = 25.0 * sc;
+    if let Some(ed) = edit {
+        for (k, label) in crate::tags::FIELDS.iter().enumerate() {
+            let r = skin.r(info_field(k));
+            text_mid(fonts, c, true, label, px, lx as f32, r.cy(), pal().label);
+            let on = k == ed.focus;
+            let b = s(2).max(1);
+            c.fill(
+                Rect::new(r.x - b, r.y - b, r.w + 2 * b, r.h + 2 * b),
+                if on { rgb(255, 255, 255) } else { rgb(150, 152, 204) },
+            );
+            c.fill(r, rgb(0, 0, 0));
+            // a text longer than its box shows its end, where the typing is
+            let pad = s(8);
+            let room = (r.w - 2 * pad) as f32;
+            let tw = fonts.width(false, &ed.fields[k], px);
+            let x = r.x as f32 + pad as f32 - (tw - room + s(4) as f32).max(0.0);
+            c.set_clip(Rect::new(r.x + b, r.y, r.w - 2 * b, r.h));
+            let end = text_mid(fonts, c, false, &ed.fields[k], px, x, r.cy(), pal().text);
+            if on && blink_on() {
+                c.fill(
+                    Rect::new(end as i32 + s(2), r.y + s(6), s(2).max(1), r.h - s(12)),
+                    pal().text,
+                );
+            }
+            c.reset_clip();
+        }
+        for (r, word) in INFO_BUTTONS {
+            word_button(c, fonts, skin.r(r), word, 19.0 * sc, s(3).max(1));
+        }
+        c.set_clip(Rect::ltrb(lx, s(416), w - s(30), h - s(20)));
+        text_mid(fonts, c, false, ed.note, 20.0 * sc, lx as f32, s(434), pal().label);
+        c.reset_clip();
+        return;
+    }
     c.set_clip(Rect::ltrb(lx, s(70), w - s(30), h - s(24)));
     for (k, (label, value)) in rows.iter().enumerate() {
         let cy = s(98) + k as i32 * s(30);
-        text_mid(fonts, c, true, label, px, lx as f32, cy, LABEL);
+        text_mid(fonts, c, true, label, px, lx as f32, cy, pal().label);
         text_mid(fonts, c, false, value, px, vx as f32, cy, rgb(255, 255, 255));
     }
     c.reset_clip();
@@ -1440,7 +1552,7 @@ pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, 
     let x = s(246) as f32;
     text_mid(fonts, c, true, "SnazzAMP", 62.0 * sc, x, s(124), rgb(255, 255, 255));
     let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-    text_mid(fonts, c, true, version, 28.0 * sc, x, s(178), GREEN);
+    text_mid(fonts, c, true, version, 28.0 * sc, x, s(178), pal().text);
     text_mid(
         fonts,
         c,
@@ -1449,7 +1561,7 @@ pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, 
         26.0 * sc,
         x,
         s(222),
-        LABEL,
+        pal().label,
     );
     text_mid(
         fonts,
@@ -1459,10 +1571,10 @@ pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, 
         26.0 * sc,
         x,
         s(252),
-        LABEL,
+        pal().label,
     );
     let link = ABOUT_URL.trim_start_matches("https://");
-    let col = if hover_link { rgb(160, 255, 160) } else { GREEN };
+    let col = if hover_link { rgb(160, 255, 160) } else { pal().text };
     let end = text_mid(fonts, c, false, link, 27.0 * sc, x, g.link.cy(), col);
     c.fill(
         Rect::new(x as i32, g.link.cy() + s(15), (end - x) as i32, s(2).max(1)),
@@ -1476,7 +1588,7 @@ pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, 
         24.0 * sc,
         x,
         s(342),
-        LABEL,
+        pal().label,
     );
     text_mid(
         fonts,
@@ -1486,7 +1598,7 @@ pub fn draw_about(c: &mut Canvas, skin: &Skin, fonts: &mut Fonts, icon: &Image, 
         24.0 * sc,
         x,
         s(372),
-        LABEL,
+        pal().label,
     );
 
     // OK button

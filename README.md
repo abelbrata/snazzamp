@@ -134,7 +134,9 @@ Settings are kept in `%APPDATA%\SnazzAMP\config.json`. In the portable copy
 | Sleep timer | Menu, "Sleep timer": stop after a time, or at the end of the track. |
 | Queue | Right click a playlist row, "Play next". Queued rows are played first, in the order shown as `[1]`, `[2]`. |
 | Explorer | The installer can add SnazzAMP to "Open with" and "Add to SnazzAMP playlist" to the right-click menu (on Windows 11 under "Show more options"). Which program opens music by default stays your choice in Windows. |
-| Updates | At start SnazzAMP asks GitHub for the newest release and says so when there is one; nothing is downloaded or installed by itself. Switch it off with "Check for updates at start" in the menu. |
+| Tray and taskbar | An icon in the notification area: a click hides or shows the player, a right-click has Play, Next and Exit. With "Close button hides to tray" the music goes on when the player is closed. The taskbar preview of the player has Previous, Play / Pause and Next buttons. |
+| Edit tags | In the track info window (`I`), `EDIT` or `F2` opens the tag editor: title, artist, album, year, genre, track number and the cover picture (JPEG or PNG). `Enter` saves, `Esc` cancels. The file that plays goes on at the same place after saving. Works for MP3, FLAC, Ogg, Opus, M4A, WAV, AIFF and APE. |
+| Updates | At start SnazzAMP asks GitHub for the newest release and says so when there is one. Nothing is downloaded by itself: "Update to SnazzAMP ... now" in the menu fetches the installer from the release page, checks it against the SHA-256 GitHub gives for it, closes the player, installs and starts the new one. A portable copy gets the release page in the browser instead. Switch the check off with "Check for updates at start" in the menu. |
 
 ### Skins
 
@@ -143,7 +145,12 @@ A skin is a folder of PNG pictures with the names of the built-in ones, in a
 it in the menu under "Skin". Pictures a skin leaves out come from the built-in
 skin.
 
-Seven extra skins come with the player:
+A skin can also change the colours of what the player draws itself (clock,
+titles, list rows, the selected row, visualizer, equalizer curve) with a
+`colors.json` in its folder; "Create skin template" writes one with the
+built-in colours to start from.
+
+Seven extra skins come with the player, each with its own colours:
 
 | Skin | Look |
 |---|---|
@@ -164,8 +171,8 @@ All three scripts are starting points for skins of your own.
 skin to start from, with a `guide` folder: one picture per window on which
 every button (pink) and every area the program draws into (blue) is marked
 and named, and a `README.txt` with the sizes and rules. Positions are fixed;
-a skin changes how things look, not where they are. Text colours are fixed
-too, so display areas should stay dark.
+a skin changes how things look, not where they are. Display areas are
+filled black by the program, so choose text colours that read on black.
 
 ## Building
 
@@ -187,6 +194,8 @@ cargo test                       # unit tests (window magnet, sliders, playlists
 | `src/gfx.rs` | Tiny software renderer: pictures, sprites, text |
 | `src/audio.rs` | Decoding (symphonia), output (rodio), equalizer, spectrum |
 | `src/midi.rs` | MIDI file reader and synthesizer |
+| `src/shell.rs` | Tray icon and the buttons in the taskbar preview |
+| `src/tags.rs` | Reading and writing tags for the tag editor |
 | `src/net.rs` | Internet radio: streams, song titles, recording, station directory; update check |
 | `src/smtc.rs` | Media keys and Windows' media panel |
 | `src/state.rs` | Playlist, transport, settings |

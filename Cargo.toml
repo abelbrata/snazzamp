@@ -1,6 +1,6 @@
 [package]
 name = "snazzamp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 description = "SnazzAMP - a retro skinned music player with three magnetic windows"
@@ -23,7 +23,8 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "2"
-windows = { version = "0.58", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT"] }
+sha2 = "0.10"
+windows = { version = "0.58", features = ["Foundation", "Media", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -31,7 +32,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
 ] }
+lofty = "0.26.0"
 
 [build-dependencies]
 winresource = "0.1"

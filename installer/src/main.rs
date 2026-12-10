@@ -6,6 +6,8 @@
 //!   snazzamp-setup.exe              install, with questions
 //!   snazzamp-setup.exe --silent     install without questions
 //!   snazzamp-setup.exe --no-assoc   do not offer SnazzAMP for music files in Explorer
+//!   snazzamp-setup.exe --update     what the player runs to update itself: no questions,
+//!                                   waits for the player to close, then starts the new one
 //!   uninstall.exe --uninstall [--silent]
 
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ const EXE: &[u8] = include_bytes!("../../target/release/snazzamp.exe");
 type SkinFiles = &'static [(&'static str, &'static [u8])];
 const CARBON_RED: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Carbon Red/main.png")),
+    ("colors.json", include_bytes!("../../skins/Carbon Red/colors.json")),
     ("eq.png", include_bytes!("../../skins/Carbon Red/eq.png")),
     ("pl.png", include_bytes!("../../skins/Carbon Red/pl.png")),
     ("radio.png", include_bytes!("../../skins/Carbon Red/radio.png")),
@@ -69,6 +72,7 @@ const CARBON_RED: SkinFiles = &[
 ];
 const NEON_GRID: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Neon Grid/main.png")),
+    ("colors.json", include_bytes!("../../skins/Neon Grid/colors.json")),
     ("eq.png", include_bytes!("../../skins/Neon Grid/eq.png")),
     ("pl.png", include_bytes!("../../skins/Neon Grid/pl.png")),
     ("radio.png", include_bytes!("../../skins/Neon Grid/radio.png")),
@@ -110,6 +114,7 @@ const NEON_GRID: SkinFiles = &[
 ];
 const RETRO_HIFI: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Retro Hi-Fi/main.png")),
+    ("colors.json", include_bytes!("../../skins/Retro Hi-Fi/colors.json")),
     ("eq.png", include_bytes!("../../skins/Retro Hi-Fi/eq.png")),
     ("pl.png", include_bytes!("../../skins/Retro Hi-Fi/pl.png")),
     ("radio.png", include_bytes!("../../skins/Retro Hi-Fi/radio.png")),
@@ -157,6 +162,7 @@ const RETRO_HIFI: SkinFiles = &[
 ];
 const CASSETTE: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Cassette/main.png")),
+    ("colors.json", include_bytes!("../../skins/Cassette/colors.json")),
     ("eq.png", include_bytes!("../../skins/Cassette/eq.png")),
     ("pl.png", include_bytes!("../../skins/Cassette/pl.png")),
     ("radio.png", include_bytes!("../../skins/Cassette/radio.png")),
@@ -198,6 +204,7 @@ const CASSETTE: SkinFiles = &[
 ];
 const TERMINAL: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Terminal/main.png")),
+    ("colors.json", include_bytes!("../../skins/Terminal/colors.json")),
     ("eq.png", include_bytes!("../../skins/Terminal/eq.png")),
     ("pl.png", include_bytes!("../../skins/Terminal/pl.png")),
     ("radio.png", include_bytes!("../../skins/Terminal/radio.png")),
@@ -240,6 +247,7 @@ const TERMINAL: SkinFiles = &[
 
 const BLOCK_WORLD: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Block World/main.png")),
+    ("colors.json", include_bytes!("../../skins/Block World/colors.json")),
     ("eq.png", include_bytes!("../../skins/Block World/eq.png")),
     ("pl.png", include_bytes!("../../skins/Block World/pl.png")),
     ("radio.png", include_bytes!("../../skins/Block World/radio.png")),
@@ -288,6 +296,7 @@ const BLOCK_WORLD: SkinFiles = &[
 
 const VICE_SUNSET: SkinFiles = &[
     ("main.png", include_bytes!("../../skins/Vice Sunset/main.png")),
+    ("colors.json", include_bytes!("../../skins/Vice Sunset/colors.json")),
     ("eq.png", include_bytes!("../../skins/Vice Sunset/eq.png")),
     ("pl.png", include_bytes!("../../skins/Vice Sunset/pl.png")),
     ("radio.png", include_bytes!("../../skins/Vice Sunset/radio.png")),
@@ -458,11 +467,35 @@ fn fail(silent: bool, text: &str) -> ! {
     std::process::exit(1)
 }
 
-fn install(assoc: bool) -> Result<PathBuf, String> {
+/// Writes the player; with `patient`, tries for a while, because the player
+/// that asked for the update is still closing.
+fn write_exe(exe: &Path, patient: bool) -> std::io::Result<()> {
+    let tries = if patient { 60 } else { 1 };
+    let mut last = Ok(());
+    for k in 0..tries {
+        if k > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        last = std::fs::write(exe, EXE);
+        if last.is_ok() {
+            break;
+        }
+    }
+    last
+}
+
+/// Is SnazzAMP offered for music files in Explorer now?
+fn associated() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(format!("Software\\Classes\\{PROGID}"))
+        .is_ok()
+}
+
+fn install(assoc: bool, patient: bool) -> Result<PathBuf, String> {
     let dir = install_dir()?;
     let exe = dir.join("snazzamp.exe");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    std::fs::write(&exe, EXE).map_err(|e| {
+    write_exe(&exe, patient).map_err(|e| {
         format!(
             "Cannot write {}.\nIf SnazzAMP is running, close it and try again.\n\n{e}",
             exe.display()
@@ -577,6 +610,18 @@ fn main() {
         return;
     }
 
+    // asked for by the player itself: no questions, the Explorer choice stays
+    // as it is, and the new player starts when it is in place
+    if args.iter().any(|a| a == "--update") {
+        match install(associated(), true) {
+            Ok(exe) => {
+                let _ = Command::new(exe).spawn();
+            }
+            Err(e) => fail(false, &e),
+        }
+        return;
+    }
+
     let dir = install_dir().unwrap_or_else(|e| fail(silent, &e));
     if !silent {
         let text = format!(
@@ -592,7 +637,7 @@ fn main() {
         let text = "Offer SnazzAMP for music files in Explorer?\n\nThis adds SnazzAMP to \"Open with\" and puts \"Add to SnazzAMP playlist\" into the right-click menu of music files and folders. The program that opens your music by default is not changed.";
         assoc = ask(text, MessageButtons::YesNo) == MessageDialogResult::Yes;
     }
-    match install(assoc) {
+    match install(assoc, false) {
         Ok(_) if silent => {}
         Ok(exe) => {
             let text = format!("{APP} is installed.\nYou find it in the Start menu.\n\nStart it now?");
