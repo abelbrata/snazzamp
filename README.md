@@ -1,6 +1,6 @@
 # SnazzAMP
 
-A small retro music player for Windows, written in Rust. Skinned windows
+A small retro music player for Windows, macOS, and Linux, written in Rust. Skinned windows
 — player, equalizer, playlist and radio — that stick to each other like magnets.
 
 <p align="center"><img src="docs/screenshot.png" width="420" alt="SnazzAMP: player, equalizer and playlist windows"></p>
@@ -26,20 +26,91 @@ A small retro music player for Windows, written in Rust. Skinned windows
 - Reads artist and title from tags.
 - Opens and saves the classic playlist formats: `.m3u`, `.m3u8` and `.pls`.
 - Drag and drop files or folders onto any window.
-- Five sizes, from 80 % to 200 %.
-- One self-contained exe of about 10 MB. No runtime to install.
+- Scale the interface by dragging the bottom-right grip. The selected size is saved.
+- The Windows executable is self-contained.
 
-## Download
+## Installation
 
-Get the latest build from the [Releases](https://github.com/abelbrata/snazzamp/releases) page:
+### Download the installers
 
-| File | What it is |
-|---|---|
-| `SnazzAMP-x.y.z-windows-x64-setup.exe` | Installer for the current user. No administrator rights needed. |
-| `SnazzAMP-x.y.z-windows-x64-portable.zip` | Unzip anywhere and run. Settings stay in the folder. |
+Download the latest macOS disk image, Debian package, or Fedora RPM from
+[SnazzAMP Releases](https://github.com/epitty1023/snazzamp/releases).
+Select the file for your operating system and processor.
 
-Windows 10 or 11, 64-bit. The files are not code-signed, so Windows SmartScreen
-shows a warning the first time: choose **More info → Run anyway**.
+The original [Windows releases](https://github.com/abelbrata/snazzamp/releases)
+provide the Windows installer and portable ZIP.
+
+### macOS
+
+The universal disk image supports macOS 12 and later on Intel and Apple silicon,
+including M4.
+
+1. Open `SnazzAMP-0.4.0-macos-universal.dmg`.
+2. Drag **SnazzAMP** to **Applications**, then open it from Applications.
+3. If macOS blocks the first launch, open **System Settings → Privacy &
+   Security** and choose **Open Anyway** after attempting to open SnazzAMP.
+
+The app is ad hoc signed and is not notarized by Apple. When updating an existing
+installation, quit SnazzAMP and replace the app in Applications. Its saved
+settings include the selected window size.
+
+### Debian Linux
+
+The packages support Debian 12 and newer. Choose the package for your processor.
+Run these commands from the folder containing the downloaded package.
+
+For 64-bit Intel or AMD:
+
+```bash
+sudo apt install ./snazzamp_0.4.0_amd64.deb
+```
+
+For 64-bit ARM:
+
+```bash
+sudo apt install ./snazzamp_0.4.0_arm64.deb
+```
+
+Launch **SnazzAMP** from the applications menu or run `snazzamp`.
+
+### Fedora Linux
+
+These RPM packages have been tested on Fedora 42. Choose the package for your
+processor and run the corresponding command from its download folder.
+
+For 64-bit Intel or AMD:
+
+```bash
+sudo dnf install ./snazzamp-0.4.0-1.fc42.x86_64.rpm
+```
+
+For 64-bit ARM:
+
+```bash
+sudo dnf install ./snazzamp-0.4.0-1.fc42.aarch64.rpm
+```
+
+Launch **SnazzAMP** from the applications menu or run `snazzamp`. Other
+RPM-based distributions have not been tested.
+
+On Linux, SnazzAMP uses X11 or XWayland for magnetic window positioning.
+Tray controls, global media controls, and in-app installer updates are available
+on Windows.
+
+### Building installers
+
+Install stable Rust first. The scripts put packages in `dist/` by default.
+
+- **macOS:** Install Xcode Command Line Tools, run
+  `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then
+  run `packaging/macos.sh`.
+- **Debian:** Install `build-essential pkg-config libasound2-dev libgtk-3-dev`,
+  then run `packaging/debian.sh`.
+- **Fedora:** Install `gcc gcc-c++ make alsa-lib-devel gtk3-devel
+  pkgconf-pkg-config rpm-build`, then run `packaging/rpm.sh`.
+
+Drag the bottom-right grip of the player to resize the interface. The selected
+size is saved when SnazzAMP exits.
 
 ## Using it
 
@@ -77,7 +148,7 @@ Keyboard:
 | `J` or `Ctrl+F` | Find in the playlist: type, `↑` `↓` choose, `Enter` plays, `Esc` closes |
 | `I` | Track info: tags and cover picture |
 | `Ctrl+M` | Mini mode |
-| Media keys | Play / pause, stop, next, previous, also while another program is in front |
+| Media keys (Windows) | Play / pause, stop, next, previous, also while another program is in front |
 | `Ctrl+L` | Open location: type or paste a stream address |
 | `Enter` | Play the selected row |
 | `Delete` | Remove the selected rows |
