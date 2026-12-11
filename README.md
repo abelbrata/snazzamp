@@ -33,20 +33,12 @@ A small retro music player for Windows, macOS, and Linux, written in Rust. Skinn
 
 ### Download the installers
 
-The platform builds are attached to successful GitHub Actions runs. Sign in to
-GitHub, open the relevant run, and download its artifact from the **Artifacts**
-section. GitHub Actions artifacts expire according to the repository's retention
-settings.
+Download the latest macOS disk image, Debian package, or Fedora RPM from
+[SnazzAMP Releases](https://github.com/epitty1023/snazzamp/releases).
+Select the file for your operating system and processor.
 
-- [macOS and Debian builds](https://github.com/epitty1023/snazzamp/actions/workflows/desktop-packages.yml)
-  include the universal Mac disk image and Debian packages.
-- [Fedora RPM builds](https://github.com/epitty1023/snazzamp/actions/workflows/rpm-packages.yml)
-  include Intel/AMD and ARM packages.
-- The original [Windows releases](https://github.com/abelbrata/snazzamp/releases)
-  provide the Windows installer and portable ZIP.
-
-For these builds, select a successful run on the `port/macos-debian` branch.
-Download the artifact for your computer and extract the downloaded ZIP.
+The original [Windows releases](https://github.com/abelbrata/snazzamp/releases)
+provide the Windows installer and portable ZIP.
 
 ### macOS
 
