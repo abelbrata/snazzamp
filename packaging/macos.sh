@@ -42,7 +42,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-lipo "$app/Contents/MacOS/snazzamp" -verify_arch x86_64 arm64
+slices=" $(lipo -archs "$app/Contents/MacOS/snazzamp") "
+[[ "$slices" == *" x86_64 "* && "$slices" == *" arm64 "* ]]
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ln -s /Applications "$stage/Applications"

@@ -242,7 +242,7 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    /// Uses fonts that every Windows has.
+    /// Loads the desktop fonts used to render the skin.
     pub fn load() -> Result<Fonts, String> {
         use std::path::PathBuf;
 
