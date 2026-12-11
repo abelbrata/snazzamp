@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Added macOS support for Intel and Apple silicon, including M4, with a
+  universal disk image for macOS 12 and later.
+- Added Debian Linux support for 64-bit Intel/AMD and ARM, with installable
+  .deb packages. Magnetic windows use X11 or XWayland.
+- Added native desktop menus, clipboard integration, platform-specific
+  settings folders, bundled skins, and build workflows for the new platforms.
+- Added a visible grip at the bottom-right corner of the player. Drag it to
+  scale the interface and its attached windows. The selected size is saved
+  when the player exits.
+- New installations start at a smaller size. Existing installations retain
+  their saved size.
+- Windows tray and taskbar controls, global media controls, and in-app
+  installer updates remain specific to Windows.
+
 ## 0.4.0
 
 - Update from inside the player: the menu entry fetches the new installer,
