@@ -596,6 +596,16 @@ impl App {
                 draw::draw_pl(&mut w.canvas, st, skin, fonts, pressed);
             }
         }
+        if i == MAIN {
+            let (width, height) = (w.canvas.w, w.canvas.h);
+            for step in 0..3 {
+                let length = 3 + step * 4;
+                w.canvas.fill(
+                    Rect::new(width - length - 2, height - 3 - step * 4, length, 2),
+                    0xffd0d0c0,
+                );
+            }
+        }
         present(w);
     }
 
@@ -2820,6 +2830,19 @@ impl App {
                 self.test_log += &format!(
                     "{} slider magnet: near the middle {near_db} dB, far from it {far_db:.1} dB\n",
                     pf(near_db == 0.0 && far_db > 2.0)
+                );
+            }
+            8 if t > 4.3 => {
+                let (width, height) = self.wins[MAIN].size;
+                let old_scale = self.skin.scale;
+                self.fake_press(MAIN, (width - 5, height - 5));
+                self.fake_move((-width / 3, 0));
+                self.on_release(el);
+                let ok = self.skin.scale < old_scale * 0.8 && self.wins[MAIN].size.0 < width;
+                self.test_log += &format!(
+                    "{} corner resize changed scale from {old_scale:.3} to {:.3}\n",
+                    if ok { "PASS" } else { "FAIL" },
+                    self.skin.scale
                 );
             }
             _ => return,
