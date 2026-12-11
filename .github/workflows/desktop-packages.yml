@@ -44,9 +44,14 @@ jobs:
           apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev libxkbcommon-x11-0 xvfb xauth openbox xdotool python3 xdg-utils
       - run: cargo test --locked --release
       - run: packaging/debian.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnazzAMP-Debian-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
       - name: Install the package and exercise the player under X11
         run: |
-          apt-get install -y --no-install-recommends ./dist/*.deb
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./dist/*.deb
           python3 - <<'PY'
           import math
           import struct
@@ -67,24 +72,24 @@ jobs:
           cat /tmp/decode.txt
           grep '^ok ' /tmp/decode.txt
           mkdir -p /tmp/snazzamp-smoke
-          timeout 30 xvfb-run -a -s '-screen 0 1600x1000x24' sh -ec '
+          if ! timeout 25 xvfb-run -a -s '-screen 0 1600x1000x24' sh -exc '
             openbox >/tmp/openbox.log 2>&1 &
             /usr/bin/snazzamp --snapshot /tmp/snazzamp-smoke --wait 8 --selftest /tmp/tone.wav /tmp/tone2.wav /tmp/tone3.wav &
             player=$!
-            main=$(xdotool search --sync --onlyvisible --name "^SnazzAMP$" | head -1)
+            main=$(timeout 8 xdotool search --sync --onlyvisible --name "^SnazzAMP$" | head -1)
+            test -n "$main"
             xdotool mousemove --window "$main" 35 30 click 3
             sleep 0.5
             xdotool key Escape
             wait "$player"
-          '
+          '; then
+            cat /tmp/openbox.log
+            ls -la /tmp/snazzamp-smoke
+            exit 1
+          fi
           test -s /tmp/snazzamp-smoke/main.png
           test -s /tmp/snazzamp-smoke/eq.png
           test -s /tmp/snazzamp-smoke/playlist.png
           cat /tmp/snazzamp-smoke/info.txt
           grep -q "^PASS dragging the player" /tmp/snazzamp-smoke/info.txt
           grep -q "^PASS playlist row dragged" /tmp/snazzamp-smoke/info.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SnazzAMP-Debian-${{ matrix.arch }}
-          path: dist/*.deb
-          if-no-files-found: error

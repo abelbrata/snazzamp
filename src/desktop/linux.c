@@ -99,6 +99,7 @@ uint32_t snazz_menu_show(void *menu) {
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
     connect_items(menu, &selected);
     g_signal_connect(menu, "selection-done", G_CALLBACK(finish_menu), loop);
+    g_signal_connect(menu, "deactivate", G_CALLBACK(finish_menu), loop);
     gtk_widget_show_all(GTK_WIDGET(menu));
 
     GdkDisplay *display = desktop();
@@ -107,8 +108,10 @@ uint32_t snazz_menu_show(void *menu) {
     GdkEvent *event = gdk_event_new(GDK_BUTTON_RELEASE);
     event->button.window = g_object_ref(root);
     event->button.button = 3;
-    event->button.time = gdk_x11_get_server_time(root);
+    // CurrentTime lets X11 timestamp the grab without waiting on a root-window event.
+    event->button.time = GDK_CURRENT_TIME;
     gdk_event_set_device(event, pointer);
+    gdk_event_set_source_device(event, pointer);
     GdkRectangle anchor = {0, 0, 1, 1};
     snazz_cursor(&anchor.x, &anchor.y);
     gtk_menu_popup_at_rect(GTK_MENU(menu), root, &anchor, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_WEST, event);
