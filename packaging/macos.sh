@@ -42,7 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-lipo -verify_arch x86_64 arm64 "$app/Contents/MacOS/snazzamp"
+lipo "$app/Contents/MacOS/snazzamp" -verify_arch x86_64 arm64
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ln -s /Applications "$stage/Applications"
