@@ -3258,7 +3258,7 @@ fn main() {
         cfg.scale = s;
     }
     if !(0.3..=2.0).contains(&cfg.scale) {
-        // first start: the biggest size that leaves room for the player and
+        // first start: up to 100%, leaving room for the player and
         // the equalizer with the playlist beside them
         let (cx, cy) = win::cursor_pos();
         let work = win::work_area(cx, cy);
@@ -3266,7 +3266,7 @@ fn main() {
         cfg.scale = *SCALES
             .iter()
             .rev()
-            .find(|s| h * **s <= work.h as f32 * 0.94 && w * **s <= work.w as f32 * 0.94)
+            .find(|s| **s <= 0.5 && h * **s <= work.h as f32 * 0.94 && w * **s <= work.w as f32 * 0.94)
             .unwrap_or(&SCALES[0]);
     }
     let fonts = match Fonts::load() {
