@@ -56,6 +56,7 @@ pub enum Hit {
     Misc,
     Opts,
     Grip,
+    ScaleGrip,
     List,
     Scroll,
     RadioBtn,
@@ -169,11 +170,17 @@ fn config_path() -> Option<PathBuf> {
             return Some(dir.join("settings").join("config.json"));
         }
     }
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("SnazzAMP")
-            .join("config.json"),
-    )
+    #[cfg(windows)]
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("SnazzAMP");
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/SnazzAMP");
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?
+        .join("snazzamp");
+    Some(dir.join("config.json"))
 }
 
 /// The folder of the settings (and of skins, and of notes between two starts).
@@ -297,7 +304,15 @@ pub fn parse_playlist(text: &str, pls: bool, base: &Path) -> Vec<PlItem> {
         let path = if net::is_url_str(name) {
             PathBuf::from(name)
         } else {
-            let name = name.strip_prefix("file:///").unwrap_or(name);
+            let name = if let Some(path) = name.strip_prefix("file:///") {
+                if cfg!(windows) {
+                    path
+                } else {
+                    &name["file://".len()..]
+                }
+            } else {
+                name
+            };
             if name.contains("://") {
                 // other kinds of addresses (mms, rtsp ...) cannot be played
                 continue;
@@ -1234,31 +1249,51 @@ mod tests {
         assert_eq!(ids(&l), [2, 0, 1]);
     }
 
+    #[cfg(windows)]
+    const PLAYLIST_PATHS: (&str, &str, &str) = (r"D:\Lists", r"C:\Music\a.mp3", r"sub\b.flac");
+    #[cfg(not(windows))]
+    const PLAYLIST_PATHS: (&str, &str, &str) = ("/home/music/lists", "/home/music/a.mp3", "sub/b.flac");
+
     #[test]
     fn reads_m3u_with_comments_and_relative_names() {
-        let text = "#EXTM3U\r\n#EXTINF:215,Artist - Song\r\nC:\\Music\\a.mp3\r\nsub\\b.flac\r\n\r\n#EXTINF:-1,Radio One\r\nhttp://radio.example/stream\r\nmms://old.example/x\r\n";
-        let got = parse_playlist(text, false, Path::new("D:\\Lists"));
-        let item = |p: &str, t: Option<&str>| PlItem {
-            path: PathBuf::from(p),
-            title: t.map(str::to_string),
+        let (base, absolute, relative) = PLAYLIST_PATHS;
+        let uri = if cfg!(windows) {
+            "file:///C:/Music/c.mp3"
+        } else {
+            "file:///home/music/c.mp3"
         };
+        let uri_path = if cfg!(windows) {
+            "C:/Music/c.mp3"
+        } else {
+            "/home/music/c.mp3"
+        };
+        let text = format!("#EXTM3U\r\n#EXTINF:215,Artist - Song\r\n{absolute}\r\n{relative}\r\n{uri}\r\n\r\n#EXTINF:-1,Radio One\r\nhttp://radio.example/stream\r\nmms://old.example/x\r\n");
+        let base = Path::new(base);
+        let got = parse_playlist(&text, false, base);
+        let file = |path| PlItem { path, title: None };
         assert_eq!(
             got,
             [
-                item("C:\\Music\\a.mp3", None),
-                item("D:\\Lists\\sub\\b.flac", None),
-                item("http://radio.example/stream", Some("Radio One")),
+                file(PathBuf::from(absolute)),
+                file(base.join(relative)),
+                file(PathBuf::from(uri_path)),
+                PlItem {
+                    path: PathBuf::from("http://radio.example/stream"),
+                    title: Some("Radio One".into()),
+                },
             ]
         );
     }
 
     #[test]
     fn reads_pls() {
-        let text = "[playlist]\nFile1=C:\\Music\\a.mp3\nTitle1=Song\nLength1=215\nfile2 = b.ogg\nFile3=https://radio.example/live\nTitle3=Radio Two\nNumberOfEntries=3\nVersion=2\n";
-        let got = parse_playlist(text, true, Path::new("D:\\Lists"));
+        let (base, absolute, _) = PLAYLIST_PATHS;
+        let text = format!("[playlist]\nFile1={absolute}\nTitle1=Song\nLength1=215\nfile2 = b.ogg\nFile3=https://radio.example/live\nTitle3=Radio Two\nNumberOfEntries=3\nVersion=2\n");
+        let base = Path::new(base);
+        let got = parse_playlist(&text, true, base);
         assert_eq!(got.len(), 3);
-        assert_eq!(got[0].path, PathBuf::from("C:\\Music\\a.mp3"));
-        assert_eq!(got[1].path, PathBuf::from("D:\\Lists\\b.ogg"));
+        assert_eq!(got[0].path, PathBuf::from(absolute));
+        assert_eq!(got[1].path, base.join("b.ogg"));
         assert_eq!(got[2].title.as_deref(), Some("Radio Two"));
         assert_eq!(got[0].title, None);
     }

@@ -285,7 +285,11 @@ pub fn skin_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
         v.push(d.join("skins"));
+        #[cfg(target_os = "macos")]
+        v.extend(d.parent().map(|bundle| bundle.join("Resources/skins")));
     }
+    #[cfg(target_os = "linux")]
+    v.push(PathBuf::from("/usr/share/snazzamp/skins"));
     if let Some(d) = crate::state::config_dir() {
         let d = d.join("skins");
         if !v.contains(&d) {
