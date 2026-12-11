@@ -13,11 +13,16 @@ fn main() {
         }
         "linux" => {
             println!("cargo:rerun-if-changed=src/desktop/linux.c");
-            let gtk = pkg_config::probe_library("gtk+-3.0").expect("install libgtk-3-dev");
+            let gtk = pkg_config::Config::new()
+                .cargo_metadata(false)
+                .probe("gtk+-3.0")
+                .expect("install libgtk-3-dev");
             cc::Build::new()
                 .file("src/desktop/linux.c")
                 .includes(gtk.include_paths)
                 .compile("snazzamp_desktop");
+            // GTK must follow the static shim that references its symbols.
+            pkg_config::probe_library("gtk+-3.0").expect("install libgtk-3-dev");
         }
         _ => {}
     }

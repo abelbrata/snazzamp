@@ -24,7 +24,7 @@ cat > "$stage/DEBIAN/control" <<CONTROL
 Package: snazzamp
 Version: $version
 Architecture: $arch
-Maintainer: SnazzAMP contributors <https://github.com/epitty1023/snazzamp/issues>
+Maintainer: SnazzAMP contributors <641536+epitty1023@users.noreply.github.com>
 Section: sound
 Priority: optional
 Depends: libc6 (>= 2.36), libgcc-s1, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64, libx11-xcb1, libxkbcommon-x11-0, ca-certificates, fonts-dejavu-core, xdg-utils, zenity | xdg-desktop-portal-gtk | xdg-desktop-portal-kde
