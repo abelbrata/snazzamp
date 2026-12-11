@@ -8,11 +8,18 @@ mod draw;
 mod gfx;
 mod midi;
 mod net;
+#[cfg(windows)]
 mod shell;
 mod skin;
+#[cfg(windows)]
 mod smtc;
 mod state;
 mod tags;
+#[cfg(windows)]
+mod win;
+
+#[cfg(not(windows))]
+#[path = "desktop.rs"]
 mod win;
 
 use std::num::NonZeroU32;
@@ -25,7 +32,9 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+#[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
+#[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
@@ -34,6 +43,38 @@ use gfx::{Canvas, Fonts, Rect};
 use skin::Skin;
 use state::{Config, Hit, Play, State};
 use win::MenuItem;
+
+fn native_handle(window: &Window) -> isize {
+    #[cfg(windows)]
+    if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
+        return handle.hwnd.get();
+    }
+    let _ = window;
+    0
+}
+
+fn owned_window(attrs: WindowAttributes, owner: isize) -> WindowAttributes {
+    #[cfg(windows)]
+    {
+        attrs.with_skip_taskbar(true).with_owner_window(owner)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = owner;
+        attrs
+    }
+}
+
+fn open_external(path: impl AsRef<std::ffi::OsStr>) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
 
 /// How close (screen pixels) an edge must come before it snaps.
 const SNAP: i32 = 14;
@@ -138,10 +179,7 @@ fn magnet(v: f32, travel: i32, th: i32, off: bool) -> f32 {
 
 fn new_win(el: &ActiveEventLoop, attrs: WindowAttributes, pos: (i32, i32), size: (i32, i32)) -> Win {
     let window = Rc::new(el.create_window(attrs).expect("cannot create window"));
-    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    };
+    let hwnd = native_handle(&window);
     let ctx = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let surface = softbuffer::Surface::new(&ctx, window.clone()).expect("softbuffer surface");
     Win {
@@ -293,8 +331,10 @@ struct App {
     tag_edit: Option<TagEdit>,
     /// cover of the playing track for the full-screen visualizer: (file, picture)
     full_cover: Option<(PathBuf, Option<gfx::Image>)>,
+    #[cfg(windows)]
     smtc: Option<smtc::Smtc>,
     /// tray icon and taskbar buttons
+    #[cfg(windows)]
     shell: Option<shell::Shell>,
     tray: bool,
     close_to_tray: bool,
@@ -332,18 +372,24 @@ enum Claim {
 }
 
 fn claim_instance(dir: &std::path::Path, opts: &Opts) -> Claim {
-    use std::os::windows::fs::OpenOptionsExt;
     let inbox = dir.join("inbox");
     if std::fs::create_dir_all(&inbox).is_err() {
         return Claim::None;
     }
-    // the file stays open, unshared, for as long as this program lives
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(dir.join("instance.lock"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let lock = options.open(dir.join("instance.lock"));
+    #[cfg(not(windows))]
+    let lock = lock.and_then(|file| match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    });
     match lock {
         Ok(f) => {
             // notes nobody read are old
@@ -355,7 +401,10 @@ fn claim_instance(dir: &std::path::Path, opts: &Opts) -> Claim {
             Claim::Mine(Instance { _lock: f, inbox })
         }
         // 32 = "the file is used by another program"
-        Err(e) if e.raw_os_error() == Some(32) => {
+        Err(e)
+            if (cfg!(windows) && e.raw_os_error() == Some(32))
+                || (!cfg!(windows) && e.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
             let verb = match (opts.paths.is_empty(), opts.enqueue) {
                 (true, _) => "show",
                 (false, true) => "enqueue",
@@ -454,24 +503,29 @@ impl App {
         let titles = ["SnazzAMP", "SnazzAMP Equalizer", "SnazzAMP Playlist", "SnazzAMP Radio"];
         let mut owner = 0isize;
         for i in 0..NW {
-            let mut attrs = Window::default_attributes()
+            let attrs = Window::default_attributes()
                 .with_title(titles[i])
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_visible(false)
                 .with_inner_size(PhysicalSize::new(sizes[i].0 as u32, sizes[i].1 as u32))
                 .with_position(PhysicalPosition::new(pos[i].0, pos[i].1))
-                .with_window_icon(icon.clone())
-                .with_undecorated_shadow(false);
+                .with_window_icon(icon.clone());
+            #[cfg(windows)]
+            let mut attrs = attrs.with_undecorated_shadow(false);
+            #[cfg(target_os = "linux")]
+            let mut attrs = {
+                use winit::platform::x11::WindowAttributesExtX11;
+                attrs.with_name("SnazzAMP", "snazzamp")
+            };
+            #[cfg(target_os = "macos")]
+            let mut attrs = attrs;
             if i != MAIN {
                 // owned windows stay with the player and have no taskbar button
-                attrs = attrs.with_skip_taskbar(true).with_owner_window(owner);
+                attrs = owned_window(attrs, owner);
             }
             let window = Rc::new(el.create_window(attrs).expect("cannot create window"));
-            let hwnd = match window.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => 0,
-            };
+            let hwnd = native_handle(&window);
             if i == MAIN {
                 owner = hwnd;
             }
@@ -646,7 +700,7 @@ impl App {
             n += 1;
         }
         if self.export_skin_template(&dir) {
-            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            open_external(&dir);
             let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
             self.st.message = Some(format!("Skin template \"{name}\" created - choose it in the Skin menu"));
         } else {
@@ -655,6 +709,7 @@ impl App {
     }
 
     /// Media keys, and what Windows' media panel shows.
+    #[cfg(windows)]
     fn tick_media(&mut self) {
         let Some(m) = self.smtc.as_mut() else { return };
         let mut keys = Vec::new();
@@ -664,11 +719,17 @@ impl App {
         let playing = self.st.play == Play::Playing;
         for k in keys {
             match k {
+                #[cfg(windows)]
                 smtc::MediaKey::Play if !playing => self.st.play(),
+                #[cfg(windows)]
                 smtc::MediaKey::Pause if playing => self.st.pause(),
+                #[cfg(windows)]
                 smtc::MediaKey::Play | smtc::MediaKey::Pause => {}
+                #[cfg(windows)]
                 smtc::MediaKey::Stop => self.st.stop(),
+                #[cfg(windows)]
                 smtc::MediaKey::Next => self.st.next(true),
+                #[cfg(windows)]
                 smtc::MediaKey::Prev => self.st.prev(),
             }
             self.mark_all();
@@ -693,7 +754,9 @@ impl App {
     }
 
     fn recordings_dir() -> PathBuf {
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(PathBuf::from)
+            .unwrap_or_default();
         home.join("Music").join("SnazzAMP Recordings")
     }
 
@@ -822,7 +885,7 @@ impl App {
     }
 
     fn tag_key(&mut self, event: &KeyEvent) {
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         let shift = self.mods.shift_key();
         let Some(ed) = self.tag_edit.as_mut() else { return };
         let n = ed.fields.len();
@@ -878,9 +941,8 @@ impl App {
             .with_decorations(false)
             .with_resizable(false)
             .with_inner_size(PhysicalSize::new(size.0 as u32, size.1 as u32))
-            .with_position(PhysicalPosition::new(pos.0, pos.1))
-            .with_skip_taskbar(true)
-            .with_owner_window(self.wins[MAIN].hwnd);
+            .with_position(PhysicalPosition::new(pos.0, pos.1));
+        let attrs = owned_window(attrs, self.wins[MAIN].hwnd);
         let w = new_win(el, attrs, pos, size);
         win::square_corners(w.hwnd);
         if self.st.on_top {
@@ -1024,9 +1086,8 @@ impl App {
             .with_decorations(false)
             .with_resizable(false)
             .with_inner_size(PhysicalSize::new(g.size.0 as u32, g.size.1 as u32))
-            .with_position(PhysicalPosition::new(pos.0, pos.1))
-            .with_skip_taskbar(true)
-            .with_owner_window(self.wins[MAIN].hwnd);
+            .with_position(PhysicalPosition::new(pos.0, pos.1));
+        let attrs = owned_window(attrs, self.wins[MAIN].hwnd);
         let w = new_win(el, attrs, pos, g.size);
         win::square_corners(w.hwnd);
         if self.st.on_top {
@@ -1076,7 +1137,7 @@ impl App {
             } => {
                 if g.link.contains(x, y) {
                     // Explorer hands the address to the default browser
-                    let _ = std::process::Command::new("explorer").arg(draw::ABOUT_URL).spawn();
+                    open_external(draw::ABOUT_URL);
                 } else if g.close.contains(x, y) {
                     self.about = None;
                 } else if g.ok.contains(x, y) {
@@ -1383,7 +1444,7 @@ impl App {
         let g = pl_geo(&self.skin, self.wins[PL].size.1);
         let row = self.st.scroll + ((y - g.list.y - g.pad).max(0) / g.row_h) as usize;
         let n = self.st.list.len();
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         self.list_drag = None;
         if self.st.find.is_some() {
             // a click on a match plays it
@@ -1494,7 +1555,7 @@ impl App {
     }
 
     fn radio_key(&mut self, el: &ActiveEventLoop, event: &KeyEvent) {
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         let n = self.radio.shown().len();
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => self.radio_go(),
@@ -2139,8 +2200,11 @@ impl App {
             MenuItem::Check(5, "Always on top", self.st.on_top),
             MenuItem::Check(6, "Show time remaining", self.st.show_remaining),
             MenuItem::Sep,
+            #[cfg(windows)]
             MenuItem::Check(100, "Tray icon", self.tray),
+            #[cfg(windows)]
             MenuItem::Check(101, "Close button hides to tray", self.close_to_tray),
+            #[cfg(windows)]
             MenuItem::Check(18, "Check for updates at start", self.check_updates),
             MenuItem::Item(8, "About SnazzAMP..."),
             MenuItem::Item(9, "Exit"),
@@ -2177,18 +2241,20 @@ impl App {
             14 => self.open_info_selected(el),
             17 => self.start_update(),
             18 => self.check_updates = !self.check_updates,
+            #[cfg(windows)]
             100 => {
                 self.tray = !self.tray;
                 if let Some(sh) = self.shell.as_mut() {
                     sh.set_tray(self.tray);
                 }
             }
+            #[cfg(windows)]
             101 => self.close_to_tray = !self.close_to_tray,
             58 => self.create_skin_template(),
             59 => {
                 if let Some(dir) = Self::my_skins_dir() {
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    open_external(dir);
                 }
             }
             60 => self.set_skin("", None),
@@ -2201,7 +2267,7 @@ impl App {
             16 => {
                 let dir = Self::recordings_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                open_external(dir);
             }
             40..=45 => {
                 self.st.sleep_at = None;
@@ -2234,7 +2300,7 @@ impl App {
     }
 
     fn on_key(&mut self, el: &ActiveEventLoop, key: &Key) {
-        let ctrl = self.mods.control_key();
+        let ctrl = self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key());
         match key {
             Key::Named(NamedKey::Escape) => {
                 if self.full.is_some() {
@@ -2305,7 +2371,7 @@ impl App {
         }
         let Some(u) = self.update.clone() else { return };
         if !self.can_self_update() {
-            let _ = std::process::Command::new("explorer").arg(net::RELEASES_URL).spawn();
+            open_external(net::RELEASES_URL);
             return;
         }
         let dir = std::env::temp_dir().join("SnazzAMP-update");
@@ -2354,11 +2420,12 @@ impl App {
 
     /// The close button: ends the player, or hides it into the tray.
     fn close_player(&mut self, el: &ActiveEventLoop) {
+        #[cfg(windows)]
         if self.close_to_tray && self.tray && self.shell.is_some() {
             self.set_in_tray(true);
-        } else {
-            self.quit(el);
+            return;
         }
+        self.quit(el);
     }
 
     /// Hides every window (the music goes on), or brings them back.
@@ -2380,6 +2447,7 @@ impl App {
     }
 
     /// Clicks on the tray icon and on the taskbar buttons.
+    #[cfg(windows)]
     fn tick_shell(&mut self, el: &ActiveEventLoop) {
         let Some(sh) = self.shell.as_mut() else { return };
         let events = sh.poll();
@@ -2388,14 +2456,20 @@ impl App {
         sh.show_buttons(self.st.play == Play::Playing);
         for e in events {
             match e {
+                #[cfg(windows)]
                 shell::ShellEvent::TrayClick => {
                     let hide = !self.in_tray;
                     self.set_in_tray(hide);
                 }
+                #[cfg(windows)]
                 shell::ShellEvent::TrayMenu => self.tray_menu(el, tray_hwnd),
+                #[cfg(windows)]
                 shell::ShellEvent::Prev => self.st.prev(),
+                #[cfg(windows)]
                 shell::ShellEvent::Next => self.st.next(true),
+                #[cfg(windows)]
                 shell::ShellEvent::PlayPause => self.play_pause(),
+                #[cfg(windows)]
                 shell::ShellEvent::Renew => {
                     if let Some(sh) = self.shell.as_mut() {
                         sh.renew();
@@ -2406,6 +2480,7 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     fn play_pause(&mut self) {
         if self.st.play == Play::Playing {
             self.st.pause();
@@ -2414,6 +2489,7 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     fn tray_menu(&mut self, el: &ActiveEventLoop, hwnd: isize) {
         let playing = self.st.play == Play::Playing;
         let items = [
@@ -2466,7 +2542,10 @@ impl App {
         self.about = None;
         self.info_win = None;
         self.full = None;
-        self.shell = None;
+        #[cfg(windows)]
+        {
+            self.shell = None;
+        }
         self.st.stop();
         el.exit();
     }
@@ -2495,12 +2574,14 @@ impl App {
             }
         }
         self.tick_fetch(el);
+        #[cfg(windows)]
         self.tick_media();
         if self.tag_edit.is_some() && self.ticks.is_multiple_of(7) {
             if let Some(w) = &self.info_win {
                 w.window.request_redraw();
             }
         }
+        #[cfg(windows)]
         self.tick_shell(el);
         if self.opts.record.is_some()
             && !self.record_done
@@ -2803,7 +2884,13 @@ impl App {
                 self.st.engine.net.as_ref().map(|n| n.state.lock().unwrap().clone()),
             );
         }
-        log += &format!("media controls: {}\n", self.smtc.is_some());
+        #[cfg(windows)]
+        log += &format!(
+            "media controls: {}
+",
+            self.smtc.is_some()
+        );
+        #[cfg(windows)]
         if self.opts.shell_test {
             self.set_in_tray(true);
             let hidden = self.wins.iter().all(|w| w.window.is_visible() == Some(false));
@@ -2838,8 +2925,12 @@ impl ApplicationHandler for App {
             return;
         }
         self.create_windows(el);
-        self.smtc = smtc::Smtc::new(self.wins[MAIN].hwnd);
+        #[cfg(windows)]
+        {
+            self.smtc = smtc::Smtc::new(self.wins[MAIN].hwnd);
+        }
         // not in test runs, unless a test asks for it
+        #[cfg(windows)]
         if self.opts.snapshot.is_none() || self.opts.shell_test {
             let mut sh = shell::Shell::new(self.wins[MAIN].hwnd);
             sh.set_tip("SnazzAMP");
@@ -3195,7 +3286,9 @@ fn main() {
     // never in test runs, unless a test asks for it
     let update_rx = match (&opts.update_test, opts.snapshot.is_some()) {
         (Some(v), _) => Some(net::check_update(v.clone())),
-        (None, false) if check_updates => Some(net::check_update(env!("CARGO_PKG_VERSION").to_string())),
+        (None, false) if cfg!(windows) && check_updates => {
+            Some(net::check_update(env!("CARGO_PKG_VERSION").to_string()))
+        }
         _ => None,
     };
     let (skin_name, skin_dir) = match &opts.skin {
@@ -3217,7 +3310,13 @@ fn main() {
     let rd_h = skin.s(cfg.radio_h).clamp(lo, hi);
     let radio = net::Radio::new(cfg.radio_favs.clone());
     let st = State::new(&cfg);
-    let event_loop = EventLoop::new().expect("event loop");
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        builder.with_x11();
+    }
+    let event_loop = builder.build().expect("event loop");
     let mut app = App {
         opts,
         cfg,
@@ -3259,7 +3358,9 @@ fn main() {
         info_path: PathBuf::new(),
         tag_edit: None,
         full_cover: None,
+        #[cfg(windows)]
         smtc: None,
+        #[cfg(windows)]
         shell: None,
         tray,
         close_to_tray,

@@ -1,0 +1,90 @@
+name: macOS and Debian packages
+on:
+  push:
+    branches: [main, port/macos-debian]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --locked --release --target aarch64-apple-darwin
+      - run: packaging/macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnazzAMP-macOS-universal
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  debian:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.95-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and smoke test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libasound2-dev libgtk-3-dev libxkbcommon-x11-0 xvfb xauth openbox xdotool python3 xdg-utils
+      - run: cargo test --locked --release
+      - run: packaging/debian.sh
+      - name: Install the package and exercise the player under X11
+        run: |
+          apt-get install -y --no-install-recommends ./dist/*.deb
+          python3 - <<'PY'
+          import math
+          import struct
+          import wave
+
+          with wave.open('/tmp/tone.wav', 'wb') as audio:
+              audio.setparams((1, 2, 44100, 0, 'NONE', 'not compressed'))
+              audio.writeframes(b''.join(
+                  struct.pack('<h', round(1000 * math.sin(2 * math.pi * 440 * i / 44100)))
+                  for i in range(44100 * 10)
+              ))
+          PY
+          printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' > /tmp/asound.conf
+          export ALSA_CONFIG_PATH=/tmp/asound.conf
+          cp /tmp/tone.wav /tmp/tone2.wav
+          cp /tmp/tone.wav /tmp/tone3.wav
+          /usr/bin/snazzamp --check /tmp/decode.txt /tmp/tone.wav
+          cat /tmp/decode.txt
+          grep '^ok ' /tmp/decode.txt
+          mkdir -p /tmp/snazzamp-smoke
+          timeout 30 xvfb-run -a -s '-screen 0 1600x1000x24' sh -ec '
+            openbox >/tmp/openbox.log 2>&1 &
+            /usr/bin/snazzamp --snapshot /tmp/snazzamp-smoke --wait 8 --selftest /tmp/tone.wav /tmp/tone2.wav /tmp/tone3.wav &
+            player=$!
+            main=$(xdotool search --sync --onlyvisible --name "^SnazzAMP$" | head -1)
+            xdotool mousemove --window "$main" 35 30 click 3
+            sleep 0.5
+            xdotool key Escape
+            wait "$player"
+          '
+          test -s /tmp/snazzamp-smoke/main.png
+          test -s /tmp/snazzamp-smoke/eq.png
+          test -s /tmp/snazzamp-smoke/pl.png
+          cat /tmp/snazzamp-smoke/info.txt
+          grep -q "^PASS dragging the player" /tmp/snazzamp-smoke/info.txt
+          grep -q "^PASS playlist row dragged" /tmp/snazzamp-smoke/info.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnazzAMP-Debian-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error

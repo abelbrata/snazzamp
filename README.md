@@ -1,6 +1,6 @@
 # SnazzAMP
 
-A small retro music player for Windows, written in Rust. Skinned windows
+A small retro music player for Windows, macOS, and Debian Linux, written in Rust. Skinned windows
 — player, equalizer, playlist and radio — that stick to each other like magnets.
 
 <p align="center"><img src="docs/screenshot.png" width="420" alt="SnazzAMP: player, equalizer and playlist windows"></p>
@@ -41,6 +41,20 @@ Get the latest build from the [Releases](https://github.com/abelbrata/snazzamp/r
 Windows 10 or 11, 64-bit. The files are not code-signed, so Windows SmartScreen
 shows a warning the first time: choose **More info → Run anyway**.
 
+### macOS and Debian packages
+
+The [macOS and Debian packaging workflow](https://github.com/epitty1023/snazzamp/actions/workflows/desktop-packages.yml) builds these packages.
+
+| File | Installation |
+|---|---|
+| `SnazzAMP-x.y.z-macos-universal.dmg` | Open the disk image and drag SnazzAMP into Applications. Supports macOS 12 or newer on Intel and Apple silicon. |
+| `snazzamp_x.y.z_amd64.deb` | On 64-bit Intel or AMD Debian 12 or newer, run `sudo apt install ./snazzamp_x.y.z_amd64.deb`. |
+| `snazzamp_x.y.z_arm64.deb` | On 64-bit ARM Debian 12 or newer, run `sudo apt install ./snazzamp_x.y.z_arm64.deb`. |
+
+The macOS build is ad hoc signed and has no Apple notarization. If Gatekeeper blocks the first launch, go to System Settings → Privacy & Security → Open Anyway after trying to open it once. Debian uses X11 or XWayland for magnetic window positioning. On a Wayland desktop, enable XWayland. Tray controls, global media controls, and in-app installer updates are Windows features.
+
+To build locally, install stable Rust. On macOS, install Xcode Command Line Tools and run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `packaging/macos.sh`. On Debian, install `build-essential pkg-config libasound2-dev libgtk-3-dev` and run `packaging/debian.sh`. Both scripts write to `dist/` by default.
+
 ## Using it
 
 | Where | What it does |
@@ -77,7 +91,7 @@ Keyboard:
 | `J` or `Ctrl+F` | Find in the playlist: type, `↑` `↓` choose, `Enter` plays, `Esc` closes |
 | `I` | Track info: tags and cover picture |
 | `Ctrl+M` | Mini mode |
-| Media keys | Play / pause, stop, next, previous, also while another program is in front |
+| Media keys (Windows) | Play / pause, stop, next, previous, also while another program is in front |
 | `Ctrl+L` | Open location: type or paste a stream address |
 | `Enter` | Play the selected row |
 | `Delete` | Remove the selected rows |

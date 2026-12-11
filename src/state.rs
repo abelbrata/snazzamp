@@ -169,11 +169,17 @@ fn config_path() -> Option<PathBuf> {
             return Some(dir.join("settings").join("config.json"));
         }
     }
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("SnazzAMP")
-            .join("config.json"),
-    )
+    #[cfg(windows)]
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("SnazzAMP");
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/SnazzAMP");
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?
+        .join("snazzamp");
+    Some(dir.join("config.json"))
 }
 
 /// The folder of the settings (and of skins, and of notes between two starts).

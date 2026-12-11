@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SnazzAMP
+Comment=Play music and internet radio
+Exec=snazzamp %F
+Icon=snazzamp
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=SnazzAMP
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/x-mpegurl;audio/x-scpls;audio/midi;
