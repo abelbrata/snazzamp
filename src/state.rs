@@ -56,6 +56,7 @@ pub enum Hit {
     Misc,
     Opts,
     Grip,
+    ScaleGrip,
     List,
     Scroll,
     RadioBtn,

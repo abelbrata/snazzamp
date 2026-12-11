@@ -237,6 +237,8 @@ struct Press {
     pos0: [(i32, i32); NW],
     group: Vec<usize>,
     h0: i32,
+    scale0: f32,
+    width0: i32,
     inside: bool,
 }
 
@@ -1399,6 +1401,9 @@ impl App {
     // ------------------------------------------------------------- mouse
 
     fn hit_test(&self, i: usize, x: i32, y: i32) -> Hit {
+        if i == MAIN && x >= self.wins[i].size.0 - 18 && y >= self.wins[i].size.1 - 18 {
+            return Hit::ScaleGrip;
+        }
         controls(i, &self.skin, self.wins[i].size.1)
             .into_iter()
             .find(|(_, r)| r.contains(x, y))
@@ -1416,6 +1421,8 @@ impl App {
             pos0: [self.wins[0].pos, self.wins[1].pos, self.wins[2].pos, self.wins[3].pos],
             group,
             h0: self.wins[i].size.1,
+            scale0: self.skin.scale,
+            width0: self.wins[i].size.0,
             inside: true,
         });
         // a double click on the player's title bar switches mini mode
@@ -1714,6 +1721,13 @@ impl App {
         match hit {
             Hit::Drag => return self.drag_windows(),
             Hit::Grip => return self.resize_window(),
+            Hit::ScaleGrip => {
+                let (cx, _) = self.cursor_screen();
+                let width = (p.width0 + cx - p.cursor0.0).max(1);
+                let scale = (p.scale0 * width as f32 / p.width0 as f32).clamp(0.2, 1.0);
+                self.set_scale(scale);
+                return;
+            }
             Hit::Volume => {
                 let r = sk.r(skin::M_VOL);
                 let v = slider_val(r.x, r.right(), sk.vol.w / 2, x);
@@ -1810,7 +1824,7 @@ impl App {
                     }
                 }
             }
-            Hit::Drag | Hit::Grip | Hit::Volume | Hit::Balance | Hit::Band(_) | Hit::Scroll => {}
+            Hit::Drag | Hit::Grip | Hit::ScaleGrip | Hit::Volume | Hit::Balance | Hit::Band(_) | Hit::Scroll => {}
             Hit::RdList | Hit::RdScroll | Hit::RdField => {}
             hit if p.inside => self.action(el, p.win, hit),
             _ => {}
@@ -3024,7 +3038,9 @@ impl ApplicationHandler for App {
                             self.wins[i].window.set_cursor(CursorIcon::Text);
                             return;
                         }
-                        self.wins[i].window.set_cursor(if grip {
+                        self.wins[i].window.set_cursor(if hit == Hit::ScaleGrip {
+                            CursorIcon::NwseResize
+                        } else if grip {
                             CursorIcon::NsResize
                         } else {
                             CursorIcon::Default
@@ -3257,7 +3273,7 @@ fn main() {
     if let Some(s) = opts.scale {
         cfg.scale = s;
     }
-    if !(0.3..=2.0).contains(&cfg.scale) {
+    if !(0.2..=2.0).contains(&cfg.scale) {
         // first start: up to 100%, leaving room for the player and
         // the equalizer with the playlist beside them
         let (cx, cy) = win::cursor_pos();

@@ -55,6 +55,8 @@ The macOS build is ad hoc signed and has no Apple notarization. If Gatekeeper bl
 
 To build locally, install stable Rust. On macOS, install Xcode Command Line Tools and run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `packaging/macos.sh`. On Debian, install `build-essential pkg-config libasound2-dev libgtk-3-dev` and run `packaging/debian.sh`. Both scripts write to `dist/` by default.
 
+Drag the bottom-right corner of the player to resize the whole interface. The size is saved when SnazzAMP exits.
+
 ## Using it
 
 | Where | What it does |
