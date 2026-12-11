@@ -2885,11 +2885,9 @@ impl App {
             );
         }
         #[cfg(windows)]
-        log += &format!(
-            "media controls: {}
-",
-            self.smtc.is_some()
-        );
+        {
+            log += &format!("media controls: {}\n", self.smtc.is_some());
+        }
         #[cfg(windows)]
         if self.opts.shell_test {
             self.set_in_tray(true);
