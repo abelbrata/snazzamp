@@ -31,7 +31,7 @@ Release: 1%{?dist}
 Summary: Retro skinned music and internet radio player
 License: MIT
 URL: https://github.com/epitty1023/snazzamp
-Requires: dejavu-sans-fonts, xdg-utils, ca-certificates
+Requires: dejavu-sans-fonts, xdg-utils, ca-certificates, libxkbcommon-x11
 Requires: (zenity or xdg-desktop-portal-gtk)
 
 %description
