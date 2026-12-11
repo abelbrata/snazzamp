@@ -79,7 +79,7 @@ jobs:
           '
           test -s /tmp/snazzamp-smoke/main.png
           test -s /tmp/snazzamp-smoke/eq.png
-          test -s /tmp/snazzamp-smoke/pl.png
+          test -s /tmp/snazzamp-smoke/playlist.png
           cat /tmp/snazzamp-smoke/info.txt
           grep -q "^PASS dragging the player" /tmp/snazzamp-smoke/info.txt
           grep -q "^PASS playlist row dragged" /tmp/snazzamp-smoke/info.txt

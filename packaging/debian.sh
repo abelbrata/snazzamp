@@ -27,7 +27,7 @@ Architecture: $arch
 Maintainer: SnazzAMP contributors <https://github.com/epitty1023/snazzamp/issues>
 Section: sound
 Priority: optional
-Depends: libc6 (>= 2.36), libgcc-s1, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64, libx11-xcb1, libxkbcommon-x11-0, ca-certificates, xdg-utils
+Depends: libc6 (>= 2.36), libgcc-s1, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64, libx11-xcb1, libxkbcommon-x11-0, ca-certificates, xdg-utils, zenity | xdg-desktop-portal-gtk | xdg-desktop-portal-kde
 Recommends: libasound2-plugins
 Homepage: https://github.com/epitty1023/snazzamp
 Description: Retro skinned music and internet radio player
