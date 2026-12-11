@@ -244,8 +244,26 @@ pub struct Fonts {
 impl Fonts {
     /// Uses fonts that every Windows has.
     pub fn load() -> Result<Fonts, String> {
-        let dir =
-            std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+        use std::path::PathBuf;
+
+        #[cfg(windows)]
+        let (dir, regular, bold) = (
+            PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts"),
+            &["arial.ttf", "segoeui.ttf", "tahoma.ttf", "verdana.ttf"][..],
+            &["arialbd.ttf", "segoeuib.ttf", "tahomabd.ttf", "verdanab.ttf"][..],
+        );
+        #[cfg(target_os = "macos")]
+        let (dir, regular, bold) = (
+            PathBuf::from("/System/Library/Fonts/Supplemental"),
+            &["Arial.ttf", "Verdana.ttf", "Tahoma.ttf"][..],
+            &["Arial Bold.ttf", "Verdana Bold.ttf", "Tahoma Bold.ttf"][..],
+        );
+        #[cfg(target_os = "linux")]
+        let (dir, regular, bold) = (
+            PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+            &["DejaVuSans.ttf"][..],
+            &["DejaVuSans-Bold.ttf"][..],
+        );
         let first = |names: &[&str]| -> Result<fontdue::Font, String> {
             for n in names {
                 if let Ok(bytes) = std::fs::read(dir.join(n)) {
@@ -257,8 +275,8 @@ impl Fonts {
             Err(format!("No usable font found in {}", dir.display()))
         };
         Ok(Fonts {
-            regular: first(&["arial.ttf", "segoeui.ttf", "tahoma.ttf", "verdana.ttf"])?,
-            bold: first(&["arialbd.ttf", "segoeuib.ttf", "tahomabd.ttf", "verdanab.ttf"])?,
+            regular: first(regular)?,
+            bold: first(bold)?,
             cache: HashMap::new(),
         })
     }
