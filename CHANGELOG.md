@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Fedora RPM packages for x86_64 and aarch64.
+
 - Added macOS support for Intel and Apple silicon, including M4, with a
   universal disk image for macOS 12 and later.
 - Added Debian Linux support for 64-bit Intel/AMD and ARM, with installable

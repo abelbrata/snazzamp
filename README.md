@@ -57,6 +57,14 @@ To build locally, install stable Rust. On macOS, install Xcode Command Line Tool
 
 Drag the bottom-right corner of the player to resize the whole interface. The size is saved when SnazzAMP exits.
 
+### RPM packages
+
+Fedora packages are available for x86_64 and aarch64. Install a downloaded package
+with `sudo dnf install ./snazzamp-0.4.0-1.*.rpm`. Fedora needs X11 or
+XWayland for magnetic window positioning. To build on Fedora, install Rust,
+`gcc`, `alsa-lib-devel`, `gtk3-devel`, `pkgconf-pkg-config` and
+`rpm-build`, then run `packaging/rpm.sh`.
+
 ## Using it
 
 | Where | What it does |

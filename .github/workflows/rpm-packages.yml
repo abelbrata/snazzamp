@@ -1,0 +1,71 @@
+name: Fedora RPM packages
+on:
+  push:
+    branches: [main, port/macos-debian]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    container: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          dnf -y install gcc gcc-c++ make alsa-lib-devel gtk3-devel pkgconf-pkg-config rpm-build curl rustup xorg-x11-server-Xvfb xorg-x11-xauth openbox xdotool python3 mesa-libGL
+          rustup-init -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo test --locked --release
+      - run: packaging/rpm.sh
+      - name: Install and test the package
+        run: |
+          dnf -y install ./dist/*.rpm
+          python3 - <<'PY'
+          import math
+          import struct
+          import wave
+
+          with wave.open('/tmp/tone.wav', 'wb') as audio:
+              audio.setparams((1, 2, 44100, 0, 'NONE', 'not compressed'))
+              audio.writeframes(b''.join(
+                  struct.pack('<h', round(1000 * math.sin(2 * math.pi * 440 * i / 44100)))
+                  for i in range(44100 * 10)
+              ))
+          PY
+          printf 'pcm.!default { type null }\nctl.!default { type hw card 0 }\n' > /tmp/asound.conf
+          export ALSA_CONFIG_PATH=/tmp/asound.conf
+          cp /tmp/tone.wav /tmp/tone2.wav
+          cp /tmp/tone.wav /tmp/tone3.wav
+          snazzamp --check /tmp/decode.txt /tmp/tone.wav
+          grep '^ok ' /tmp/decode.txt
+          mkdir -p /tmp/snazzamp-smoke
+          timeout 35 xvfb-run -a -s '-screen 0 1600x1000x24' sh -ec '
+            openbox >/tmp/openbox.log 2>&1 &
+            snazzamp --snapshot /tmp/snazzamp-smoke --wait 7 --selftest /tmp/tone.wav /tmp/tone2.wav /tmp/tone3.wav &
+            player=$!
+            main=$(timeout 8 xdotool search --sync --onlyvisible --name "^SnazzAMP$" | head -1)
+            xdotool mousemove --window "$main" 35 30 click 3
+            sleep 0.5
+            xdotool key Escape
+            wait "$player"
+          '
+          cat /tmp/snazzamp-smoke/info.txt
+          grep -q '^PASS corner resize' /tmp/snazzamp-smoke/info.txt
+          test -s /tmp/snazzamp-smoke/main.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnazzAMP-Fedora-${{ matrix.arch }}
+          path: dist/*.rpm
+          if-no-files-found: error

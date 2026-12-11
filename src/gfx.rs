@@ -260,7 +260,11 @@ impl Fonts {
         );
         #[cfg(target_os = "linux")]
         let (dir, regular, bold) = (
-            PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+            if PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").exists() {
+                PathBuf::from("/usr/share/fonts/truetype/dejavu")
+            } else {
+                PathBuf::from("/usr/share/fonts/dejavu-sans-fonts")
+            },
             &["DejaVuSans.ttf"][..],
             &["DejaVuSans-Bold.ttf"][..],
         );
